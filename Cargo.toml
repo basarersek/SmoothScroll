@@ -1,0 +1,13 @@
+[package]
+name = "helium_scroll"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "HeliumScroll"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"

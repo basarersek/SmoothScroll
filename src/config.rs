@@ -1,0 +1,523 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
+
+use crate::json::{self, JsonValue};
+
+pub const MIN_TARGET_HZ: u32 = 30;
+pub const MAX_TARGET_HZ: u32 = 500;
+pub const FALLBACK_REFRESH_HZ: u32 = 60;
+
+const MIN_FRICTION: f64 = 0.5;
+const MAX_FRICTION: f64 = 50.0;
+const MIN_STEP_MULTIPLIER: f64 = 0.1;
+const MAX_STEP_MULTIPLIER: f64 = 20.0;
+const MIN_ACCEL_WINDOW_MS: f64 = 0.0;
+const MAX_ACCEL_WINDOW_MS: f64 = 2000.0;
+const MIN_ACCEL_MAX_MULTIPLIER: f64 = 1.0;
+const MAX_ACCEL_MAX_MULTIPLIER: f64 = 20.0;
+const MIN_ACCEL_EXPONENT: f64 = 0.1;
+const MAX_ACCEL_EXPONENT: f64 = 10.0;
+const MIN_ACCEL_RAW_DELTA: i32 = 1;
+const MAX_ACCEL_RAW_DELTA: i32 = 1200;
+const MIN_MAX_VELOCITY: f64 = 100.0;
+const MAX_MAX_VELOCITY: f64 = 200_000.0;
+const MIN_STOP_VELOCITY: f64 = 0.1;
+const MAX_STOP_VELOCITY: f64 = 1000.0;
+const MIN_POLL_MS: u64 = 50;
+const MAX_POLL_MS: u64 = 60_000;
+const CONFIG_FILE_NAME: &str = "config.json";
+const DEFAULT_TARGET_EXE: &str = r"C:\Program Files\imput\Helium\Application\chrome.exe";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScrollConfig {
+    pub enabled: bool,
+    pub target_hz: u32,
+    pub friction: f64,
+    pub step_multiplier: f64,
+    pub horizontal_step_multiplier: f64,
+    pub accel_window_ms: f64,
+    pub accel_max_multiplier: f64,
+    pub accel_exponent: f64,
+    pub accel_min_raw_delta: i32,
+    pub max_velocity: f64,
+    pub stop_velocity: f64,
+    pub shift_horizontal_enabled: bool,
+    pub invert_vertical: bool,
+    pub invert_horizontal: bool,
+    pub invert_shift_horizontal: bool,
+    pub cancel_on_click: bool,
+    pub config_poll_ms: u64,
+    pub target_exe_paths: Vec<String>,
+}
+
+impl Default for ScrollConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_hz: 0,
+            friction: 6.8,
+            step_multiplier: 1.0,
+            horizontal_step_multiplier: 1.0,
+            accel_window_ms: 140.0,
+            accel_max_multiplier: 2.8,
+            accel_exponent: 1.5,
+            accel_min_raw_delta: 60,
+            max_velocity: 14000.0,
+            stop_velocity: 20.0,
+            shift_horizontal_enabled: true,
+            invert_vertical: false,
+            invert_horizontal: false,
+            invert_shift_horizontal: false,
+            cancel_on_click: true,
+            config_poll_ms: 500,
+            target_exe_paths: vec![DEFAULT_TARGET_EXE.to_string()],
+        }
+    }
+}
+
+impl ScrollConfig {
+    pub fn validated(mut self) -> Self {
+        let defaults = Self::default();
+
+        if self.target_hz != 0 {
+            self.target_hz = self.target_hz.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ);
+        }
+
+        self.friction = sanitize_f64(self.friction, defaults.friction, MIN_FRICTION, MAX_FRICTION);
+        self.step_multiplier = sanitize_f64(
+            self.step_multiplier,
+            defaults.step_multiplier,
+            MIN_STEP_MULTIPLIER,
+            MAX_STEP_MULTIPLIER,
+        );
+        self.horizontal_step_multiplier = sanitize_f64(
+            self.horizontal_step_multiplier,
+            defaults.horizontal_step_multiplier,
+            MIN_STEP_MULTIPLIER,
+            MAX_STEP_MULTIPLIER,
+        );
+        self.accel_window_ms = sanitize_f64(
+            self.accel_window_ms,
+            defaults.accel_window_ms,
+            MIN_ACCEL_WINDOW_MS,
+            MAX_ACCEL_WINDOW_MS,
+        );
+        self.accel_max_multiplier = sanitize_f64(
+            self.accel_max_multiplier,
+            defaults.accel_max_multiplier,
+            MIN_ACCEL_MAX_MULTIPLIER,
+            MAX_ACCEL_MAX_MULTIPLIER,
+        );
+        self.accel_exponent = sanitize_f64(
+            self.accel_exponent,
+            defaults.accel_exponent,
+            MIN_ACCEL_EXPONENT,
+            MAX_ACCEL_EXPONENT,
+        );
+        self.accel_min_raw_delta = self
+            .accel_min_raw_delta
+            .clamp(MIN_ACCEL_RAW_DELTA, MAX_ACCEL_RAW_DELTA);
+        self.max_velocity = sanitize_f64(
+            self.max_velocity,
+            defaults.max_velocity,
+            MIN_MAX_VELOCITY,
+            MAX_MAX_VELOCITY,
+        );
+        self.stop_velocity = sanitize_f64(
+            self.stop_velocity,
+            defaults.stop_velocity,
+            MIN_STOP_VELOCITY,
+            MAX_STOP_VELOCITY,
+        );
+        if self.stop_velocity > self.max_velocity {
+            self.stop_velocity = self.max_velocity;
+        }
+        self.config_poll_ms = self.config_poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS);
+        self.target_exe_paths
+            .retain(|path| !path.trim().is_empty());
+
+        self
+    }
+
+    pub fn from_json_str(text: &str) -> Result<Self, String> {
+        let root = json::parse(text).map_err(|e| e.to_string())?;
+        if root.as_object().is_none() {
+            return Err("Root JSON value must be an object".to_string());
+        }
+
+        let mut cfg = Self::default();
+
+        if let Some(v) = root.get("enabled").and_then(JsonValue::as_bool) {
+            cfg.enabled = v;
+        }
+        if let Some(v) = root.get("target_hz").and_then(JsonValue::as_u64) {
+            cfg.target_hz = u32::try_from(v).unwrap_or(MAX_TARGET_HZ);
+        }
+        if let Some(v) = root.get("friction").and_then(JsonValue::as_f64) {
+            cfg.friction = v;
+        }
+        if let Some(v) = root.get("step_multiplier").and_then(JsonValue::as_f64) {
+            cfg.step_multiplier = v;
+        }
+        if let Some(v) = root
+            .get("horizontal_step_multiplier")
+            .and_then(JsonValue::as_f64)
+        {
+            cfg.horizontal_step_multiplier = v;
+        }
+        if let Some(v) = root.get("accel_window_ms").and_then(JsonValue::as_f64) {
+            cfg.accel_window_ms = v;
+        }
+        if let Some(v) = root
+            .get("accel_max_multiplier")
+            .and_then(JsonValue::as_f64)
+        {
+            cfg.accel_max_multiplier = v;
+        }
+        if let Some(v) = root.get("accel_exponent").and_then(JsonValue::as_f64) {
+            cfg.accel_exponent = v;
+        }
+        if let Some(v) = root.get("accel_min_raw_delta").and_then(JsonValue::as_i64) {
+            cfg.accel_min_raw_delta = i32::try_from(v).unwrap_or(MAX_ACCEL_RAW_DELTA);
+        }
+        if let Some(v) = root.get("max_velocity").and_then(JsonValue::as_f64) {
+            cfg.max_velocity = v;
+        }
+        if let Some(v) = root.get("stop_velocity").and_then(JsonValue::as_f64) {
+            cfg.stop_velocity = v;
+        }
+        if let Some(v) = root
+            .get("shift_horizontal_enabled")
+            .and_then(JsonValue::as_bool)
+        {
+            cfg.shift_horizontal_enabled = v;
+        }
+        if let Some(v) = root.get("invert_vertical").and_then(JsonValue::as_bool) {
+            cfg.invert_vertical = v;
+        }
+        if let Some(v) = root.get("invert_horizontal").and_then(JsonValue::as_bool) {
+            cfg.invert_horizontal = v;
+        }
+        if let Some(v) = root
+            .get("invert_shift_horizontal")
+            .and_then(JsonValue::as_bool)
+        {
+            cfg.invert_shift_horizontal = v;
+        }
+        if let Some(v) = root.get("cancel_on_click").and_then(JsonValue::as_bool) {
+            cfg.cancel_on_click = v;
+        }
+        if let Some(v) = root.get("config_poll_ms").and_then(JsonValue::as_u64) {
+            cfg.config_poll_ms = v;
+        }
+        if let Some(arr) = root.get("target_exe_paths").and_then(JsonValue::as_array) {
+            let mut paths = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        paths.push(s.to_string());
+                    }
+                }
+            }
+            cfg.target_exe_paths = paths;
+        }
+
+        Ok(cfg.validated())
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let paths = self
+            .target_exe_paths
+            .iter()
+            .cloned()
+            .map(JsonValue::String)
+            .collect();
+
+        let obj = JsonValue::Object(vec![
+            ("enabled".to_string(), JsonValue::Bool(self.enabled)),
+            (
+                "target_hz".to_string(),
+                JsonValue::Integer(self.target_hz as i64),
+            ),
+            ("friction".to_string(), JsonValue::Float(self.friction)),
+            (
+                "step_multiplier".to_string(),
+                JsonValue::Float(self.step_multiplier),
+            ),
+            (
+                "horizontal_step_multiplier".to_string(),
+                JsonValue::Float(self.horizontal_step_multiplier),
+            ),
+            (
+                "accel_window_ms".to_string(),
+                JsonValue::Float(self.accel_window_ms),
+            ),
+            (
+                "accel_max_multiplier".to_string(),
+                JsonValue::Float(self.accel_max_multiplier),
+            ),
+            (
+                "accel_exponent".to_string(),
+                JsonValue::Float(self.accel_exponent),
+            ),
+            (
+                "accel_min_raw_delta".to_string(),
+                JsonValue::Integer(self.accel_min_raw_delta as i64),
+            ),
+            (
+                "max_velocity".to_string(),
+                JsonValue::Float(self.max_velocity),
+            ),
+            (
+                "stop_velocity".to_string(),
+                JsonValue::Float(self.stop_velocity),
+            ),
+            (
+                "shift_horizontal_enabled".to_string(),
+                JsonValue::Bool(self.shift_horizontal_enabled),
+            ),
+            (
+                "invert_vertical".to_string(),
+                JsonValue::Bool(self.invert_vertical),
+            ),
+            (
+                "invert_horizontal".to_string(),
+                JsonValue::Bool(self.invert_horizontal),
+            ),
+            (
+                "invert_shift_horizontal".to_string(),
+                JsonValue::Bool(self.invert_shift_horizontal),
+            ),
+            (
+                "cancel_on_click".to_string(),
+                JsonValue::Bool(self.cancel_on_click),
+            ),
+            (
+                "config_poll_ms".to_string(),
+                JsonValue::Integer(self.config_poll_ms as i64),
+            ),
+            ("target_exe_paths".to_string(), JsonValue::Array(paths)),
+        ]);
+
+        let mut text = obj.to_pretty_string();
+        text.push('\n');
+        text
+    }
+
+    pub fn resolve_hz(&self, detected_hz: u32) -> u32 {
+        if self.target_hz == 0 {
+            detected_hz.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ)
+        } else {
+            self.target_hz.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ)
+        }
+    }
+}
+
+fn sanitize_f64(value: f64, fallback: f64, min: f64, max: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+pub fn default_config_path() -> PathBuf {
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent() {
+            return parent.join(CONFIG_FILE_NAME);
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return cwd.join(CONFIG_FILE_NAME);
+    }
+    PathBuf::from(CONFIG_FILE_NAME)
+}
+
+pub fn load_or_create(path: &Path) -> ScrollConfig {
+    if !path.exists() {
+        let cfg = ScrollConfig::default();
+        let _ = save(path, &cfg);
+        return cfg;
+    }
+    load_existing(path).unwrap_or_default()
+}
+
+pub fn load_existing(path: &Path) -> Option<ScrollConfig> {
+    let contents = fs::read_to_string(path).ok()?;
+    ScrollConfig::from_json_str(&contents).ok()
+}
+
+pub fn save(path: &Path, config: &ScrollConfig) -> io::Result<()> {
+    let validated = config.clone().validated();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, validated.to_json_string())
+}
+
+pub fn reset_to_defaults(path: &Path) -> io::Result<ScrollConfig> {
+    let defaults = ScrollConfig::default();
+    save(path, &defaults)?;
+    Ok(defaults)
+}
+
+pub struct ConfigWatcher {
+    stop_flag: Arc<AtomicBool>,
+    wake_pair: Arc<(Mutex<()>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ConfigWatcher {
+    pub fn spawn<F>(path: PathBuf, initial_poll_ms: u64, on_reload: F) -> Self
+    where
+        F: Fn(ScrollConfig) + Send + 'static,
+    {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let wake_pair = Arc::new((Mutex::new(()), Condvar::new()));
+
+        let thread_stop = Arc::clone(&stop_flag);
+        let thread_wake = Arc::clone(&wake_pair);
+
+        let handle = thread::spawn(move || {
+            let mut last_mtime = read_mtime(&path);
+            let mut poll_ms = initial_poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS);
+
+            while !thread_stop.load(Ordering::Acquire) {
+                let (lock, cv) = &*thread_wake;
+                let guard = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                let _ = cv.wait_timeout(guard, Duration::from_millis(poll_ms));
+
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let current_mtime = read_mtime(&path);
+                if current_mtime.is_some() && current_mtime != last_mtime {
+                    last_mtime = current_mtime;
+                    if let Some(cfg) = load_existing(&path) {
+                        poll_ms = cfg.config_poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS);
+                        on_reload(cfg);
+                    }
+                }
+            }
+        });
+
+        Self {
+            stop_flag,
+            wake_pair,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ConfigWatcher {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let (_, cv) = &*self.wake_pair;
+        cv.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn read_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_config_path(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("helium_scroll_test_{name}_{nanos}.json"))
+    }
+
+    #[test]
+    fn defaults_and_round_trip_match() {
+        let defaults = ScrollConfig::default();
+        let encoded = defaults.to_json_string();
+        let decoded = ScrollConfig::from_json_str(&encoded).expect("should parse serialized config");
+        assert_eq!(defaults, decoded);
+    }
+
+    #[test]
+    fn validates_and_clamps_out_of_range_values() {
+        let raw = r#"{
+            "enabled": false,
+            "target_hz": 1200,
+            "friction": -5.0,
+            "step_multiplier": 99.0,
+            "accel_max_multiplier": 0.2,
+            "accel_min_raw_delta": 0,
+            "max_velocity": 50.0,
+            "stop_velocity": 9999.0,
+            "config_poll_ms": 1,
+            "target_exe_paths": ["", "   ", "C:\\Apps\\Helium\\chrome.exe"]
+        }"#;
+        let cfg = ScrollConfig::from_json_str(raw).expect("should parse");
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.target_hz, MAX_TARGET_HZ);
+        assert_eq!(cfg.friction, MIN_FRICTION);
+        assert_eq!(cfg.step_multiplier, MAX_STEP_MULTIPLIER);
+        assert_eq!(cfg.accel_max_multiplier, MIN_ACCEL_MAX_MULTIPLIER);
+        assert_eq!(cfg.accel_min_raw_delta, MIN_ACCEL_RAW_DELTA);
+        assert_eq!(cfg.max_velocity, MIN_MAX_VELOCITY);
+        assert_eq!(cfg.stop_velocity, MIN_MAX_VELOCITY);
+        assert_eq!(cfg.config_poll_ms, MIN_POLL_MS);
+        assert_eq!(cfg.target_exe_paths, vec!["C:\\Apps\\Helium\\chrome.exe"]);
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let cfg = ScrollConfig::from_json_str("{}").expect("empty object valid");
+        assert_eq!(cfg, ScrollConfig::default());
+    }
+
+    #[test]
+    fn resolves_hz_with_clamping() {
+        let mut cfg = ScrollConfig::default();
+        assert_eq!(cfg.resolve_hz(165), 165);
+        assert_eq!(cfg.resolve_hz(10), MIN_TARGET_HZ);
+        assert_eq!(cfg.resolve_hz(999), MAX_TARGET_HZ);
+
+        cfg.target_hz = 120;
+        assert_eq!(cfg.resolve_hz(165), 120);
+    }
+
+    #[test]
+    fn load_or_create_creates_file_and_survives_malformed_json() {
+        let path = temp_config_path("create");
+        let _ = fs::remove_file(&path);
+
+        let created = load_or_create(&path);
+        assert_eq!(created, ScrollConfig::default());
+        assert!(path.exists());
+
+        fs::write(&path, "{not valid json").expect("write broken json");
+        let fallback = load_or_create(&path);
+        assert_eq!(fallback, ScrollConfig::default());
+
+        let reset = reset_to_defaults(&path).expect("reset succeeds");
+        assert_eq!(reset, ScrollConfig::default());
+        let reloaded = load_existing(&path).expect("reloaded succeeds");
+        assert_eq!(reloaded, ScrollConfig::default());
+
+        let _ = fs::remove_file(&path);
+    }
+}
