@@ -20,10 +20,10 @@ use engine_loop::ScrollRuntime;
 use process_filter::ProcessTargetMatcher;
 use tray::TrayController;
 use win32::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, MouseHook, SingleInstanceGuard,
-    TranslateMessage, Win32FramePacer, Win32ModifierProvider, Win32ScrollEmitter, HC_ACTION,
-    LPARAM, LRESULT, MSG, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WPARAM,
+    CachedMonitorRefreshProvider, CallNextHookEx, DispatchMessageW, GetMessageW, MouseHook,
+    SingleInstanceGuard, TranslateMessage, Win32FramePacer, Win32ModifierProvider,
+    Win32ScrollEmitter, HC_ACTION, LPARAM, LRESULT, MSG, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WPARAM,
 };
 
 const MUTEX_NAME: &str = r"Local\SmoothScrollSingleInstanceMutex";
@@ -47,6 +47,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 WM_MOUSEWHEEL => {
                     let delta = win32::extract_wheel_delta(info.mouse_data);
                     if delta != 0 && runtime.should_intercept_at(info.pt.x, info.pt.y) {
+                        runtime.update_detected_hz_at(info.pt.x, info.pt.y);
                         runtime.on_vertical_wheel(delta, Instant::now());
                         return 1;
                     }
@@ -54,6 +55,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                 WM_MOUSEHWHEEL => {
                     let delta = win32::extract_wheel_delta(info.mouse_data);
                     if delta != 0 && runtime.should_intercept_at(info.pt.x, info.pt.y) {
+                        runtime.update_detected_hz_at(info.pt.x, info.pt.y);
                         runtime.on_horizontal_wheel(delta, Instant::now());
                         return 1;
                     }
@@ -82,11 +84,15 @@ fn main() {
     let config_path = config::default_config_path();
     let initial_config = config::load_or_create(&config_path);
     let initial_poll_ms = initial_config.config_poll_ms;
-    let detected_hz = win32::detect_display_refresh_hz();
+    let detected_hz = win32::get_cursor_pos()
+        .and_then(|pt| win32::detect_monitor_refresh_hz_at(pt.x, pt.y))
+        .map(|(_, hz)| hz)
+        .unwrap_or_else(win32::detect_display_refresh_hz);
 
     let emitter = Arc::new(Win32ScrollEmitter);
     let matcher = Arc::new(ProcessTargetMatcher::new(&initial_config.target_exe_paths));
     let modifiers = Arc::new(Win32ModifierProvider);
+    let refresh_provider = Arc::new(CachedMonitorRefreshProvider::new());
 
     let runtime = ScrollRuntime::new(
         initial_config,
@@ -94,12 +100,14 @@ fn main() {
         emitter,
         matcher.clone(),
         modifiers,
+        refresh_provider,
     );
 
     let _ = HOOK_RUNTIME.set(Arc::clone(&runtime));
 
     let worker_runtime = Arc::clone(&runtime);
     let worker_handle = thread::spawn(move || {
+        win32::elevate_current_thread_priority();
         let pacer = Win32FramePacer::new();
         worker_runtime.run_loop(&pacer);
     });

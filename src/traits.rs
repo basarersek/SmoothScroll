@@ -18,3 +18,7 @@ pub trait ModifierStateProvider: Send + Sync {
 pub trait FramePacer: Send {
     fn wait_until(&self, deadline: Instant);
 }
+
+pub trait DisplayRefreshProvider: Send + Sync {
+    fn refresh_hz_at_point(&self, x: i32, y: i32) -> Option<u32>;
+}

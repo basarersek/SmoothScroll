@@ -1,10 +1,12 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::ScrollConfig;
+use crate::config::{ScrollConfig, MAX_TARGET_HZ, MIN_TARGET_HZ};
 use crate::physics::ScrollEngine;
-use crate::traits::{FramePacer, ModifierStateProvider, ScrollEmitter, TargetWindowMatcher};
+use crate::traits::{
+    DisplayRefreshProvider, FramePacer, ModifierStateProvider, ScrollEmitter, TargetWindowMatcher,
+};
 
 const MIN_FRAME_DT_SECS: f64 = 0.0001;
 const MAX_FRAME_DT_SECS: f64 = 0.05;
@@ -21,11 +23,13 @@ pub struct ScrollRuntime {
     cancel_on_click: AtomicBool,
     has_momentum: AtomicBool,
     stop_flag: AtomicBool,
+    target_hz: AtomicU32,
     state: Mutex<RuntimeState>,
     wake_cv: Condvar,
     emitter: Arc<dyn ScrollEmitter>,
     matcher: Arc<dyn TargetWindowMatcher>,
     modifiers: Arc<dyn ModifierStateProvider>,
+    refresh_provider: Arc<dyn DisplayRefreshProvider>,
 }
 
 impl ScrollRuntime {
@@ -35,14 +39,17 @@ impl ScrollRuntime {
         emitter: Arc<dyn ScrollEmitter>,
         matcher: Arc<dyn TargetWindowMatcher>,
         modifiers: Arc<dyn ModifierStateProvider>,
+        refresh_provider: Arc<dyn DisplayRefreshProvider>,
     ) -> Arc<Self> {
         let enabled = config.enabled;
         let cancel_on_click = config.cancel_on_click;
+        let target_hz = config.target_hz;
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
             cancel_on_click: AtomicBool::new(cancel_on_click),
             has_momentum: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
+            target_hz: AtomicU32::new(target_hz),
             state: Mutex::new(RuntimeState {
                 engine: ScrollEngine::default(),
                 config,
@@ -52,6 +59,7 @@ impl ScrollRuntime {
             emitter,
             matcher,
             modifiers,
+            refresh_provider,
         })
     }
 
@@ -88,6 +96,7 @@ impl ScrollRuntime {
         self.enabled.store(new_config.enabled, Ordering::Release);
         self.cancel_on_click
             .store(new_config.cancel_on_click, Ordering::Release);
+        self.target_hz.store(new_config.target_hz, Ordering::Release);
         {
             let mut guard = match self.state.lock() {
                 Ok(g) => g,
@@ -100,6 +109,22 @@ impl ScrollRuntime {
             guard.config = new_config;
         }
         self.matcher.invalidate_cache();
+    }
+
+    pub fn update_detected_hz_at(&self, x: i32, y: i32) {
+        if self.target_hz.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if let Some(hz) = self.refresh_provider.refresh_hz_at_point(x, y) {
+            let clamped = hz.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ);
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.config.target_hz == 0 && guard.detected_hz != clamped {
+                guard.detected_hz = clamped;
+            }
+        }
     }
 
     pub fn cancel_if_modifier_down(&self) -> bool {
@@ -399,17 +424,46 @@ mod tests {
         }
     }
 
+    struct MockRefreshProvider {
+        calls: AtomicUsize,
+    }
+
+    impl MockRefreshProvider {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::Acquire)
+        }
+    }
+
+    impl DisplayRefreshProvider for MockRefreshProvider {
+        fn refresh_hz_at_point(&self, x: i32, _y: i32) -> Option<u32> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            if x >= 2560 {
+                Some(180)
+            } else {
+                Some(165)
+            }
+        }
+    }
+
     #[test]
     fn emits_vertical_scroll_and_cancels_when_cursor_leaves_target() {
         let emitter = MockEmitter::new();
         let matcher = MockMatcher::new(true);
         let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
         let runtime = ScrollRuntime::new(
             ScrollConfig::default(),
             165,
             emitter.clone(),
             matcher.clone(),
             mods,
+            refresh,
         );
 
         runtime.on_vertical_wheel(-120, Instant::now());
@@ -430,12 +484,14 @@ mod tests {
         let emitter = MockEmitter::new();
         let matcher = MockMatcher::new(true);
         let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
         let runtime = ScrollRuntime::new(
             ScrollConfig::default(),
             165,
             emitter.clone(),
             matcher,
             mods.clone(),
+            refresh,
         );
 
         runtime.on_vertical_wheel(120, Instant::now());
@@ -456,12 +512,14 @@ mod tests {
         let emitter = MockEmitter::new();
         let matcher = MockMatcher::new(true);
         let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
         let runtime = ScrollRuntime::new(
             ScrollConfig::default(),
             165,
             emitter.clone(),
             matcher,
             mods.clone(),
+            refresh,
         );
 
         runtime.on_vertical_wheel(-120, Instant::now());
@@ -482,12 +540,14 @@ mod tests {
         let emitter = MockEmitter::new();
         let matcher = MockMatcher::new(true);
         let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
         let runtime = ScrollRuntime::new(
             ScrollConfig::default(),
             165,
             emitter.clone(),
             matcher,
             mods,
+            refresh,
         );
 
         let loop_runtime = Arc::clone(&runtime);
@@ -511,12 +571,14 @@ mod tests {
         let emitter = MockEmitter::new();
         let matcher = MockMatcher::new(true);
         let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
         let runtime = ScrollRuntime::new(
             ScrollConfig::default(),
             165,
             emitter,
             matcher.clone(),
             mods,
+            refresh,
         );
 
         assert!(!runtime.should_cancel_on_click_at(10, 10));
@@ -532,12 +594,14 @@ mod tests {
         let emitter = MockEmitter::new();
         let matcher = MockMatcher::new(true);
         let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
         let runtime = ScrollRuntime::new(
             ScrollConfig::default(),
             165,
             emitter.clone(),
             matcher,
             mods,
+            refresh,
         );
 
         runtime.on_horizontal_wheel(120, Instant::now());
@@ -550,5 +614,44 @@ mod tests {
         runtime.on_cancel_momentum();
         assert!(!runtime.has_active_momentum());
         assert_eq!(runtime.step_once(1.0 / 165.0), (0, 0));
+    }
+
+    #[test]
+    fn per_monitor_refresh_switches_in_auto_mode_and_respects_override() {
+        let emitter = MockEmitter::new();
+        let matcher = MockMatcher::new(true);
+        let mods = MockModifiers::new();
+        let refresh = MockRefreshProvider::new();
+        let runtime = ScrollRuntime::new(
+            ScrollConfig::default(),
+            165,
+            emitter,
+            matcher,
+            mods,
+            refresh.clone(),
+        );
+
+        assert_eq!(runtime.effective_hz(), 165);
+        runtime.update_detected_hz_at(2800, 500);
+        assert_eq!(runtime.effective_hz(), 180);
+        assert_eq!(refresh.call_count(), 1);
+
+        runtime.update_detected_hz_at(400, 500);
+        assert_eq!(runtime.effective_hz(), 165);
+        assert_eq!(refresh.call_count(), 2);
+
+        let mut pinned = ScrollConfig::default();
+        pinned.target_hz = 120;
+        runtime.update_config(pinned);
+        runtime.update_detected_hz_at(2800, 500);
+        assert_eq!(runtime.effective_hz(), 120);
+        assert_eq!(refresh.call_count(), 2);
+
+        let mut auto_cfg = ScrollConfig::default();
+        auto_cfg.target_hz = 0;
+        runtime.update_config(auto_cfg);
+        runtime.update_detected_hz_at(2800, 500);
+        assert_eq!(runtime.effective_hz(), 180);
+        assert_eq!(refresh.call_count(), 3);
     }
 }

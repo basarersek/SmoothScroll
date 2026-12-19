@@ -1,11 +1,15 @@
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{FALLBACK_REFRESH_HZ, MAX_TARGET_HZ, MIN_TARGET_HZ};
-use crate::traits::{FramePacer, ModifierStateProvider, ScrollEmitter};
+use crate::traits::{
+    DisplayRefreshProvider, FramePacer, ModifierStateProvider, ScrollEmitter,
+};
 
 pub type BOOL = i32;
 pub type WPARAM = usize;
@@ -22,6 +26,7 @@ pub type HGDIOBJ = *mut c_void;
 pub type HMENU = *mut c_void;
 pub type HBRUSH = *mut c_void;
 pub type HCURSOR = *mut c_void;
+pub type HMONITOR = *mut c_void;
 pub type HANDLE = *mut c_void;
 pub type ATOM = u16;
 pub type LPCWSTR = *const u16;
@@ -39,6 +44,12 @@ pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 pub const INFINITE: u32 = u32::MAX;
+pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+const SPIN_TAIL_THRESHOLD: Duration = Duration::from_micros(1200);
+const MONITOR_CACHE_TTL_SECS: u64 = 10;
+const MAX_MONITOR_CACHE_ENTRIES: usize = 16;
 
 pub const WH_MOUSE_LL: i32 = 14;
 pub const HC_ACTION: i32 = 0;
@@ -96,6 +107,25 @@ pub const BI_RGB: u32 = 0;
 pub struct POINT {
     pub x: i32,
     pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MONITORINFOEXW {
+    pub cb_size: u32,
+    pub rc_monitor: RECT,
+    pub rc_work: RECT,
+    pub dw_flags: u32,
+    pub sz_device: [u16; 32],
 }
 
 #[repr(C)]
@@ -306,6 +336,8 @@ extern "system" {
         f_resume: BOOL,
     ) -> BOOL;
     pub fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+    pub fn GetCurrentThread() -> HANDLE;
+    pub fn SetThreadPriority(h_thread: HANDLE, n_priority: i32) -> BOOL;
     pub fn OpenProcess(dw_desired_access: u32, b_inherit_handle: BOOL, dw_process_id: u32)
         -> HANDLE;
     pub fn QueryFullProcessImageNameW(
@@ -367,6 +399,8 @@ extern "system" {
         i_mode_num: u32,
         lp_dev_mode: *mut DEVMODEW,
     ) -> BOOL;
+    pub fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> HMONITOR;
+    pub fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFOEXW) -> BOOL;
     pub fn CreatePopupMenu() -> HMENU;
     pub fn AppendMenuW(
         h_menu: HMENU,
@@ -447,6 +481,13 @@ pub fn is_injected_tag(extra_info: usize) -> bool {
 pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as HANDLE);
+    }
+}
+
+pub fn elevate_current_thread_priority() {
+    unsafe {
+        let thread = GetCurrentThread();
+        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
     }
 }
 
@@ -704,23 +745,29 @@ impl FramePacer for Win32FramePacer {
         if remaining.is_zero() {
             return;
         }
-        if self.timer.is_null() {
-            thread::sleep(remaining);
-            return;
-        }
-        let intervals_100ns = (remaining.as_nanos() / 100)
-            .max(1)
-            .min(i64::MAX as u128) as i64;
-        let due_time = -intervals_100ns;
-        let ok = unsafe {
-            SetWaitableTimer(self.timer, &due_time, 0, null_mut(), null_mut(), 0)
-        };
-        if ok != 0 {
-            unsafe {
-                WaitForSingleObject(self.timer, INFINITE);
+        if remaining > SPIN_TAIL_THRESHOLD {
+            let sleep_duration = remaining - SPIN_TAIL_THRESHOLD;
+            if self.timer.is_null() {
+                thread::sleep(sleep_duration);
+            } else {
+                let intervals_100ns = (sleep_duration.as_nanos() / 100)
+                    .max(1)
+                    .min(i64::MAX as u128) as i64;
+                let due_time = -intervals_100ns;
+                let ok = unsafe {
+                    SetWaitableTimer(self.timer, &due_time, 0, null_mut(), null_mut(), 0)
+                };
+                if ok != 0 {
+                    unsafe {
+                        WaitForSingleObject(self.timer, INFINITE);
+                    }
+                } else {
+                    thread::sleep(sleep_duration);
+                }
             }
-        } else {
-            thread::sleep(remaining);
+        }
+        while Instant::now() < deadline {
+            core::hint::spin_loop();
         }
     }
 }
@@ -744,6 +791,112 @@ pub fn detect_display_refresh_hz() -> u32 {
         dm.dm_display_frequency.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ)
     } else {
         FALLBACK_REFRESH_HZ
+    }
+}
+
+pub fn monitor_handle_at_point(x: i32, y: i32) -> Option<usize> {
+    let hmon = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        None
+    } else {
+        Some(hmon as usize)
+    }
+}
+
+pub fn query_monitor_refresh_hz(hmonitor: usize) -> Option<u32> {
+    if hmonitor == 0 {
+        return None;
+    }
+    let mut info: MONITORINFOEXW = unsafe { zeroed() };
+    info.cb_size = size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe { GetMonitorInfoW(hmonitor as HMONITOR, &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let mut dm: DEVMODEW = unsafe { zeroed() };
+    dm.dm_size = size_of::<DEVMODEW>() as u16;
+    let dm_ok = unsafe {
+        EnumDisplaySettingsW(info.sz_device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm)
+    };
+    if dm_ok != 0 && dm.dm_display_frequency > 1 {
+        Some(dm.dm_display_frequency.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ))
+    } else {
+        None
+    }
+}
+
+pub fn detect_monitor_refresh_hz_at(x: i32, y: i32) -> Option<(usize, u32)> {
+    let hmon = monitor_handle_at_point(x, y)?;
+    let hz = query_monitor_refresh_hz(hmon)?;
+    Some((hmon, hz))
+}
+
+pub struct CachedMonitorRefreshProvider {
+    cache: Mutex<HashMap<usize, (u32, Instant)>>,
+}
+
+impl CachedMonitorRefreshProvider {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn refresh_hz_for_monitor_at<F>(
+        &self,
+        hmonitor: usize,
+        now: Instant,
+        query_hz: F,
+    ) -> Option<u32>
+    where
+        F: FnOnce(usize) -> Option<u32>,
+    {
+        if hmonitor == 0 {
+            return None;
+        }
+        let ttl = Duration::from_secs(MONITOR_CACHE_TTL_SECS);
+        {
+            let guard = match self.cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(&(hz, cached_at)) = guard.get(&hmonitor) {
+                if now.saturating_duration_since(cached_at) < ttl {
+                    return Some(hz);
+                }
+            }
+        }
+
+        let detected = query_hz(hmonitor)?;
+        let clamped = detected.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ);
+
+        let mut guard = match self.cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(&(hz, cached_at)) = guard.get(&hmonitor) {
+            if now.saturating_duration_since(cached_at) < ttl {
+                return Some(hz);
+            }
+        }
+        if guard.len() >= MAX_MONITOR_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(hmonitor, (clamped, now));
+        Some(clamped)
+    }
+}
+
+impl Default for CachedMonitorRefreshProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DisplayRefreshProvider for CachedMonitorRefreshProvider {
+    fn refresh_hz_at_point(&self, x: i32, y: i32) -> Option<u32> {
+        let hmon = monitor_handle_at_point(x, y)?;
+        self.refresh_hz_for_monitor_at(hmon, Instant::now(), query_monitor_refresh_hz)
     }
 }
 
@@ -834,6 +987,8 @@ mod tests {
         assert_eq!(size_of::<DEVMODEW>(), 220);
         assert_eq!(size_of::<BITMAPINFOHEADER>(), 40);
         assert_eq!(size_of::<ICONINFO>(), 32);
+        assert_eq!(size_of::<RECT>(), 16);
+        assert_eq!(size_of::<MONITORINFOEXW>(), 104);
     }
 
     #[test]
@@ -867,5 +1022,131 @@ mod tests {
         assert!(!is_injected_tag(0));
         assert!(!is_injected_tag(0x1234_5678));
         assert!(!is_injected_tag(INJECTED_EXTRA_INFO ^ 1));
+    }
+
+    #[test]
+    fn monitor_refresh_detection_at_point_returns_valid_handle_and_hz() {
+        let detected = detect_monitor_refresh_hz_at(0, 0);
+        assert!(detected.is_some());
+        let (hmon, hz) = detected.unwrap();
+        println!("DETECTED_MONITOR_AT_ORIGIN=0x{hmon:x}:{hz}Hz");
+        assert_ne!(hmon, 0);
+        assert!((MIN_TARGET_HZ..=MAX_TARGET_HZ).contains(&hz));
+    }
+
+    #[test]
+    fn cached_monitor_refresh_provider_caches_and_expires_after_ttl() {
+        let provider = CachedMonitorRefreshProvider::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let first = provider.refresh_hz_for_monitor_at(1001, t0, |_| {
+            calls += 1;
+            Some(165)
+        });
+        assert_eq!(first, Some(165));
+        assert_eq!(calls, 1);
+
+        let cached = provider.refresh_hz_for_monitor_at(
+            1001,
+            t0 + Duration::from_secs(5),
+            |_| {
+                calls += 1;
+                Some(180)
+            },
+        );
+        assert_eq!(cached, Some(165));
+        assert_eq!(calls, 1);
+
+        let second_mon = provider.refresh_hz_for_monitor_at(1002, t0, |_| {
+            calls += 1;
+            Some(180)
+        });
+        assert_eq!(second_mon, Some(180));
+        assert_eq!(calls, 2);
+
+        let expired = provider.refresh_hz_for_monitor_at(
+            1001,
+            t0 + Duration::from_secs(MONITOR_CACHE_TTL_SECS),
+            |_| {
+                calls += 1;
+                Some(144)
+            },
+        );
+        assert_eq!(expired, Some(144));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn elevate_current_thread_priority_sets_highest_priority() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetThreadPriority(h_thread: HANDLE) -> i32;
+        }
+
+        let priority = thread::spawn(|| {
+            elevate_current_thread_priority();
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        })
+        .join()
+        .expect("worker thread should finish");
+
+        assert_eq!(priority, THREAD_PRIORITY_HIGHEST);
+    }
+
+    #[test]
+    fn hybrid_frame_pacer_hits_deadline_accurately() {
+        let result = thread::spawn(|| {
+            elevate_current_thread_priority();
+            let pacer = Win32FramePacer::new();
+
+            let short_deadline = Instant::now() + Duration::from_micros(500);
+            pacer.wait_until(short_deadline);
+            let short_overshoot_us = Instant::now()
+                .saturating_duration_since(short_deadline)
+                .as_nanos() as f64
+                / 1000.0;
+
+            let period = Duration::from_nanos(1_000_000_000 / 165);
+            let samples = 40usize;
+            let mut deadline = Instant::now() + period;
+            let mut overshoots_us = Vec::with_capacity(samples);
+            for _ in 0..samples {
+                pacer.wait_until(deadline);
+                let now = Instant::now();
+                assert!(now >= deadline);
+                overshoots_us.push(now.saturating_duration_since(deadline).as_nanos() as f64 / 1000.0);
+                deadline += period;
+                if now > deadline {
+                    deadline = now + period;
+                }
+            }
+            (short_overshoot_us, overshoots_us)
+        })
+        .join()
+        .expect("pacer thread should finish");
+
+        let (short_overshoot_us, overshoots_us) = result;
+        let sum: f64 = overshoots_us.iter().sum();
+        let avg = sum / overshoots_us.len() as f64;
+        let max = overshoots_us
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        let min = overshoots_us
+            .iter()
+            .copied()
+            .fold(f64::MAX, f64::min);
+        let var: f64 = overshoots_us
+            .iter()
+            .map(|v| (v - avg) * (v - avg))
+            .sum::<f64>()
+            / overshoots_us.len() as f64;
+        let sd = var.sqrt();
+        println!(
+            "HYBRID_PACER_US short_overshoot={short_overshoot_us:.3} avg={avg:.3} min={min:.3} max={max:.3} sd={sd:.3}"
+        );
+        assert!(avg < 1000.0);
+        assert!(short_overshoot_us < 1000.0);
     }
 }
