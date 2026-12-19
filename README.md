@@ -1,4 +1,4 @@
-# HeliumScroll
+# SmoothScroll
 
 Native Windows system tray utility in Rust that brings macOS Chrome style smooth scrolling with velocity inertia to Chromium browsers and selected Windows apps.
 
@@ -19,7 +19,7 @@ cargo test
 cargo build --release
 ```
 
-Copy `target\release\HeliumScroll.exe` beside your desired folder and launch it. On first run, `config.json` is created automatically beside the executable.
+Copy `target\release\SmoothScroll.exe` beside your desired folder and launch it. On first run, `config.json` is created automatically beside the executable.
 
 ## Configuration
 Edit `config.json` and save to apply changes live:

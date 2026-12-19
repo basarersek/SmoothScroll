@@ -27,8 +27,8 @@ const CMD_RELOAD_CONFIG: usize = 1003;
 const CMD_RESET_DEFAULTS: usize = 1004;
 const CMD_EXIT: usize = 1005;
 
-const WINDOW_CLASS_NAME: &str = "HeliumScrollTrayWindowClass";
-const WINDOW_TITLE: &str = "HeliumScrollTrayWindow";
+const WINDOW_CLASS_NAME: &str = "SmoothScrollTrayWindowClass";
+const WINDOW_TITLE: &str = "SmoothScrollTrayWindow";
 
 struct TrayState {
     hwnd: HWND,
@@ -52,9 +52,9 @@ impl TrayState {
 
     fn current_tooltip(&self) -> &'static str {
         if self.runtime.is_enabled() {
-            "HeliumScroll: Active"
+            "SmoothScroll: Active"
         } else {
-            "HeliumScroll: Paused"
+            "SmoothScroll: Paused"
         }
     }
 
@@ -115,9 +115,9 @@ impl TrayState {
 
         let hz = self.runtime.effective_hz();
         let status_label = if self.runtime.is_enabled() {
-            format!("HeliumScroll: Active ({hz} Hz)")
+            format!("SmoothScroll: Active ({hz} Hz)")
         } else {
-            format!("HeliumScroll: Paused ({hz} Hz)")
+            format!("SmoothScroll: Paused ({hz} Hz)")
         };
         let toggle_label = if self.runtime.is_enabled() {
             "Pause"

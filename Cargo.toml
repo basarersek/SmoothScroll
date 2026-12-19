@@ -1,10 +1,10 @@
 [package]
-name = "helium_scroll"
+name = "smooth_scroll"
 version = "0.1.0"
 edition = "2021"
 
 [[bin]]
-name = "HeliumScroll"
+name = "SmoothScroll"
 path = "src/main.rs"
 
 [profile.release]

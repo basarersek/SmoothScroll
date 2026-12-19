@@ -26,7 +26,7 @@ use win32::{
     WM_MOUSEWHEEL, WM_RBUTTONDOWN, WPARAM,
 };
 
-const MUTEX_NAME: &str = r"Local\HeliumScrollSingleInstanceMutex";
+const MUTEX_NAME: &str = r"Local\SmoothScrollSingleInstanceMutex";
 
 static HOOK_RUNTIME: OnceLock<Arc<ScrollRuntime>> = OnceLock::new();
 

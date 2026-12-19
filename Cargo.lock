@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "helium_scroll"
+name = "smooth_scroll"
 version = "0.1.0"

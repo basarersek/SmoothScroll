@@ -445,7 +445,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        std::env::temp_dir().join(format!("helium_scroll_test_{name}_{nanos}.json"))
+        std::env::temp_dir().join(format!("smooth_scroll_test_{name}_{nanos}.json"))
     }
 
     #[test]
