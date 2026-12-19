@@ -30,6 +30,13 @@ const MIN_STOP_VELOCITY: f64 = 0.1;
 const MAX_STOP_VELOCITY: f64 = 1000.0;
 const MIN_POLL_MS: u64 = 50;
 const MAX_POLL_MS: u64 = 60_000;
+const MIN_ATTACK_MS: f64 = 0.0;
+const MAX_ATTACK_MS: f64 = 150.0;
+const MIN_ATTACK_INSTANT_RATIO: f64 = 0.0;
+const MAX_ATTACK_INSTANT_RATIO: f64 = 1.0;
+pub const MIN_VBLANK_PHASE_RATIO: f64 = 0.0;
+pub const MAX_VBLANK_PHASE_RATIO: f64 = 0.88;
+const DEFAULT_VBLANK_PHASE_RATIO: f64 = 0.75;
 const CONFIG_FILE_NAME: &str = "config.json";
 const DEFAULT_TARGET_EXE: &str = r"C:\Program Files\imput\Helium\Application\chrome.exe";
 
@@ -46,11 +53,16 @@ pub struct ScrollConfig {
     pub accel_min_raw_delta: i32,
     pub max_velocity: f64,
     pub stop_velocity: f64,
+    pub attack_ms: f64,
+    pub attack_instant_ratio: f64,
     pub shift_horizontal_enabled: bool,
     pub invert_vertical: bool,
     pub invert_horizontal: bool,
     pub invert_shift_horizontal: bool,
     pub cancel_on_click: bool,
+    pub vsync_lock: bool,
+    pub vblank_phase_ratio: f64,
+    pub normalize_wheel_lines: bool,
     pub config_poll_ms: u64,
     pub target_exe_paths: Vec<String>,
 }
@@ -60,20 +72,25 @@ impl Default for ScrollConfig {
         Self {
             enabled: true,
             target_hz: 0,
-            friction: 6.8,
-            step_multiplier: 1.0,
-            horizontal_step_multiplier: 1.0,
-            accel_window_ms: 140.0,
-            accel_max_multiplier: 2.8,
-            accel_exponent: 1.5,
+            friction: 7.2,
+            step_multiplier: 1.25,
+            horizontal_step_multiplier: 1.15,
+            accel_window_ms: 115.0,
+            accel_max_multiplier: 2.0,
+            accel_exponent: 1.6,
             accel_min_raw_delta: 60,
-            max_velocity: 14000.0,
-            stop_velocity: 20.0,
+            max_velocity: 4000.0,
+            stop_velocity: 23.0,
+            attack_ms: 20.0,
+            attack_instant_ratio: 0.35,
             shift_horizontal_enabled: true,
             invert_vertical: false,
             invert_horizontal: false,
             invert_shift_horizontal: false,
             cancel_on_click: true,
+            vsync_lock: true,
+            vblank_phase_ratio: DEFAULT_VBLANK_PHASE_RATIO,
+            normalize_wheel_lines: true,
             config_poll_ms: 500,
             target_exe_paths: vec![DEFAULT_TARGET_EXE.to_string()],
         }
@@ -137,6 +154,24 @@ impl ScrollConfig {
         if self.stop_velocity > self.max_velocity {
             self.stop_velocity = self.max_velocity;
         }
+        self.attack_ms = sanitize_f64(
+            self.attack_ms,
+            defaults.attack_ms,
+            MIN_ATTACK_MS,
+            MAX_ATTACK_MS,
+        );
+        self.attack_instant_ratio = sanitize_f64(
+            self.attack_instant_ratio,
+            defaults.attack_instant_ratio,
+            MIN_ATTACK_INSTANT_RATIO,
+            MAX_ATTACK_INSTANT_RATIO,
+        );
+        self.vblank_phase_ratio = sanitize_f64(
+            self.vblank_phase_ratio,
+            defaults.vblank_phase_ratio,
+            MIN_VBLANK_PHASE_RATIO,
+            MAX_VBLANK_PHASE_RATIO,
+        );
         self.config_poll_ms = self.config_poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS);
         self.target_exe_paths
             .retain(|path| !path.trim().is_empty());
@@ -191,6 +226,15 @@ impl ScrollConfig {
         if let Some(v) = root.get("stop_velocity").and_then(JsonValue::as_f64) {
             cfg.stop_velocity = v;
         }
+        if let Some(v) = root.get("attack_ms").and_then(JsonValue::as_f64) {
+            cfg.attack_ms = v;
+        }
+        if let Some(v) = root
+            .get("attack_instant_ratio")
+            .and_then(JsonValue::as_f64)
+        {
+            cfg.attack_instant_ratio = v;
+        }
         if let Some(v) = root
             .get("shift_horizontal_enabled")
             .and_then(JsonValue::as_bool)
@@ -211,6 +255,21 @@ impl ScrollConfig {
         }
         if let Some(v) = root.get("cancel_on_click").and_then(JsonValue::as_bool) {
             cfg.cancel_on_click = v;
+        }
+        if let Some(v) = root.get("vsync_lock").and_then(JsonValue::as_bool) {
+            cfg.vsync_lock = v;
+        }
+        if let Some(v) = root
+            .get("vblank_phase_ratio")
+            .and_then(JsonValue::as_f64)
+        {
+            cfg.vblank_phase_ratio = v;
+        }
+        if let Some(v) = root
+            .get("normalize_wheel_lines")
+            .and_then(JsonValue::as_bool)
+        {
+            cfg.normalize_wheel_lines = v;
         }
         if let Some(v) = root.get("config_poll_ms").and_then(JsonValue::as_u64) {
             cfg.config_poll_ms = v;
@@ -278,6 +337,14 @@ impl ScrollConfig {
                 JsonValue::Float(self.stop_velocity),
             ),
             (
+                "attack_ms".to_string(),
+                JsonValue::Float(self.attack_ms),
+            ),
+            (
+                "attack_instant_ratio".to_string(),
+                JsonValue::Float(self.attack_instant_ratio),
+            ),
+            (
                 "shift_horizontal_enabled".to_string(),
                 JsonValue::Bool(self.shift_horizontal_enabled),
             ),
@@ -296,6 +363,15 @@ impl ScrollConfig {
             (
                 "cancel_on_click".to_string(),
                 JsonValue::Bool(self.cancel_on_click),
+            ),
+            ("vsync_lock".to_string(), JsonValue::Bool(self.vsync_lock)),
+            (
+                "vblank_phase_ratio".to_string(),
+                JsonValue::Float(self.vblank_phase_ratio),
+            ),
+            (
+                "normalize_wheel_lines".to_string(),
+                JsonValue::Bool(self.normalize_wheel_lines),
             ),
             (
                 "config_poll_ms".to_string(),
@@ -487,6 +563,82 @@ mod tests {
     fn missing_fields_fall_back_to_defaults() {
         let cfg = ScrollConfig::from_json_str("{}").expect("empty object valid");
         assert_eq!(cfg, ScrollConfig::default());
+        assert_eq!(cfg.attack_ms, 20.0);
+        assert_eq!(cfg.attack_instant_ratio, 0.35);
+        assert!(cfg.vsync_lock);
+        assert_eq!(cfg.vblank_phase_ratio, DEFAULT_VBLANK_PHASE_RATIO);
+        assert!(cfg.normalize_wheel_lines);
+    }
+
+    #[test]
+    fn parses_and_clamps_attack_envelope_fields() {
+        let low = ScrollConfig::from_json_str(
+            r#"{"attack_ms": -10.0, "attack_instant_ratio": -0.5}"#,
+        )
+        .expect("should parse");
+        assert_eq!(low.attack_ms, MIN_ATTACK_MS);
+        assert_eq!(low.attack_instant_ratio, MIN_ATTACK_INSTANT_RATIO);
+
+        let high = ScrollConfig::from_json_str(
+            r#"{"attack_ms": 500.0, "attack_instant_ratio": 2.5}"#,
+        )
+        .expect("should parse");
+        assert_eq!(high.attack_ms, MAX_ATTACK_MS);
+        assert_eq!(high.attack_instant_ratio, MAX_ATTACK_INSTANT_RATIO);
+
+        let custom = ScrollConfig::from_json_str(
+            r#"{"attack_ms": 35.5, "attack_instant_ratio": 0.4}"#,
+        )
+        .expect("should parse");
+        assert_eq!(custom.attack_ms, 35.5);
+        assert_eq!(custom.attack_instant_ratio, 0.4);
+        let round_trip = ScrollConfig::from_json_str(&custom.to_json_string())
+            .expect("round trip should parse");
+        assert_eq!(round_trip.attack_ms, 35.5);
+        assert_eq!(round_trip.attack_instant_ratio, 0.4);
+
+        let mut non_finite = ScrollConfig::default();
+        non_finite.attack_ms = f64::NAN;
+        non_finite.attack_instant_ratio = f64::INFINITY;
+        let validated = non_finite.validated();
+        assert_eq!(validated.attack_ms, 20.0);
+        assert_eq!(validated.attack_instant_ratio, 0.35);
+    }
+
+    #[test]
+    fn parses_and_clamps_vblank_phase_ratio() {
+        let low = ScrollConfig::from_json_str(r#"{"vblank_phase_ratio": -0.5}"#)
+            .expect("should parse");
+        assert_eq!(low.vblank_phase_ratio, MIN_VBLANK_PHASE_RATIO);
+
+        let high = ScrollConfig::from_json_str(r#"{"vblank_phase_ratio": 1.5}"#)
+            .expect("should parse");
+        assert_eq!(high.vblank_phase_ratio, MAX_VBLANK_PHASE_RATIO);
+
+        let custom = ScrollConfig::from_json_str(r#"{"vblank_phase_ratio": 0.85}"#)
+            .expect("should parse");
+        assert_eq!(custom.vblank_phase_ratio, 0.85);
+        let round_trip = ScrollConfig::from_json_str(&custom.to_json_string())
+            .expect("round trip should parse");
+        assert_eq!(round_trip.vblank_phase_ratio, 0.85);
+
+        let mut non_finite = ScrollConfig::default();
+        non_finite.vblank_phase_ratio = f64::NAN;
+        assert_eq!(non_finite.validated().vblank_phase_ratio, DEFAULT_VBLANK_PHASE_RATIO);
+    }
+
+    #[test]
+    fn parses_vsync_and_wheel_normalization_flags() {
+        let raw = r#"{
+            "vsync_lock": false,
+            "normalize_wheel_lines": false
+        }"#;
+        let cfg = ScrollConfig::from_json_str(raw).expect("should parse");
+        assert!(!cfg.vsync_lock);
+        assert!(!cfg.normalize_wheel_lines);
+        let round_trip =
+            ScrollConfig::from_json_str(&cfg.to_json_string()).expect("round trip should parse");
+        assert_eq!(cfg, round_trip);
     }
 
     #[test]

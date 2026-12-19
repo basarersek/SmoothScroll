@@ -20,9 +20,9 @@ use engine_loop::ScrollRuntime;
 use process_filter::ProcessTargetMatcher;
 use tray::TrayController;
 use win32::{
-    CachedMonitorRefreshProvider, CallNextHookEx, DispatchMessageW, GetMessageW, MouseHook,
-    SingleInstanceGuard, TranslateMessage, Win32FramePacer, Win32ModifierProvider,
-    Win32ScrollEmitter, HC_ACTION, LPARAM, LRESULT, MSG, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
+    CachedMonitorRefreshProvider, CallNextHookEx, DispatchMessageW, DxgiVBlankPacer, GetMessageW,
+    MouseHook, SingleInstanceGuard, TranslateMessage, Win32ModifierProvider, Win32ScrollEmitter,
+    Win32WheelLinesProvider, HC_ACTION, LPARAM, LRESULT, MSG, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
     WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WPARAM,
 };
 
@@ -81,18 +81,23 @@ fn main() {
         None => return,
     };
 
+    win32::elevate_process_priority();
+
     let config_path = config::default_config_path();
     let initial_config = config::load_or_create(&config_path);
     let initial_poll_ms = initial_config.config_poll_ms;
-    let detected_hz = win32::get_cursor_pos()
-        .and_then(|pt| win32::detect_monitor_refresh_hz_at(pt.x, pt.y))
+    let initial_monitor = win32::get_cursor_pos()
+        .and_then(|pt| win32::detect_monitor_refresh_hz_at(pt.x, pt.y));
+    let detected_hz = initial_monitor
         .map(|(_, hz)| hz)
         .unwrap_or_else(win32::detect_display_refresh_hz);
+    let initial_hmonitor = initial_monitor.map(|(hmon, _)| hmon).unwrap_or(0);
 
     let emitter = Arc::new(Win32ScrollEmitter);
     let matcher = Arc::new(ProcessTargetMatcher::new(&initial_config.target_exe_paths));
     let modifiers = Arc::new(Win32ModifierProvider);
     let refresh_provider = Arc::new(CachedMonitorRefreshProvider::new());
+    let wheel_lines_provider = Arc::new(Win32WheelLinesProvider::new());
 
     let runtime = ScrollRuntime::new(
         initial_config,
@@ -101,14 +106,16 @@ fn main() {
         matcher.clone(),
         modifiers,
         refresh_provider,
+        wheel_lines_provider,
     );
+    runtime.set_active_hmonitor(initial_hmonitor);
 
     let _ = HOOK_RUNTIME.set(Arc::clone(&runtime));
 
     let worker_runtime = Arc::clone(&runtime);
     let worker_handle = thread::spawn(move || {
         win32::elevate_current_thread_priority();
-        let pacer = Win32FramePacer::new();
+        let pacer = DxgiVBlankPacer::new();
         worker_runtime.run_loop(&pacer);
     });
 

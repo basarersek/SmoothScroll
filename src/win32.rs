@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{FALLBACK_REFRESH_HZ, MAX_TARGET_HZ, MIN_TARGET_HZ};
 use crate::traits::{
-    DisplayRefreshProvider, FramePacer, ModifierStateProvider, ScrollEmitter,
+    DisplayRefreshProvider, FramePacer, ModifierStateProvider, ScrollEmitter, WheelLinesProvider,
 };
 
 pub type BOOL = i32;
@@ -45,11 +45,28 @@ pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 pub const INFINITE: u32 = u32::MAX;
 pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
 const SPIN_TAIL_THRESHOLD: Duration = Duration::from_micros(1200);
 const MONITOR_CACHE_TTL_SECS: u64 = 10;
 const MAX_MONITOR_CACHE_ENTRIES: usize = 16;
+const WHEEL_LINES_CACHE_TTL_SECS: u64 = 10;
+const DEFAULT_WHEEL_LINES: u32 = 3;
+const MIN_WHEEL_LINES: u32 = 1;
+const MAX_WHEEL_LINES: u32 = 100;
+const DXGI_ENUM_FAILURE_COOLDOWN_SECS: u64 = 2;
+const VBLANK_MIN_ELAPSED_RATIO: f64 = 0.35;
+const VBLANK_MIN_INTERVAL_RATIO: f64 = 0.75;
+
+pub const SPI_GETWHEELSCROLLLINES: u32 = 0x0068;
+
+const IID_IDXGIFACTORY1: GUID = GUID {
+    data1: 0x770aae78,
+    data2: 0xf26f,
+    data3: 0x4dba,
+    data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+};
 
 pub const WH_MOUSE_LL: i32 = 14;
 pub const HC_ACTION: i32 = 0;
@@ -126,6 +143,16 @@ pub struct MONITORINFOEXW {
     pub rc_work: RECT,
     pub dw_flags: u32,
     pub sz_device: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DXGI_OUTPUT_DESC {
+    pub device_name: [u16; 32],
+    pub desktop_coordinates: RECT,
+    pub attached_to_desktop: BOOL,
+    pub rotation: u32,
+    pub monitor: HMONITOR,
 }
 
 #[repr(C)]
@@ -336,6 +363,8 @@ extern "system" {
         f_resume: BOOL,
     ) -> BOOL;
     pub fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn SetPriorityClass(h_process: HANDLE, dw_priority_class: u32) -> BOOL;
     pub fn GetCurrentThread() -> HANDLE;
     pub fn SetThreadPriority(h_thread: HANDLE, n_priority: i32) -> BOOL;
     pub fn OpenProcess(dw_desired_access: u32, b_inherit_handle: BOOL, dw_process_id: u32)
@@ -422,6 +451,17 @@ extern "system" {
     pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
     pub fn DestroyIcon(h_icon: HICON) -> BOOL;
     pub fn SetProcessDpiAwarenessContext(value: HANDLE) -> BOOL;
+    pub fn SystemParametersInfoW(
+        ui_action: u32,
+        ui_param: u32,
+        pv_param: LPVOID,
+        f_win_ini: u32,
+    ) -> BOOL;
+}
+
+#[link(name = "dxgi")]
+extern "system" {
+    pub fn CreateDXGIFactory1(riid: *const GUID, pp_factory: *mut *mut c_void) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -481,6 +521,13 @@ pub fn is_injected_tag(extra_info: usize) -> bool {
 pub fn enable_per_monitor_dpi_awareness() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as HANDLE);
+    }
+}
+
+pub fn elevate_process_priority() {
+    unsafe {
+        let process = GetCurrentProcess();
+        SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS);
     }
 }
 
@@ -783,6 +830,365 @@ impl Drop for Win32FramePacer {
     }
 }
 
+struct ComPtr(*mut c_void);
+
+unsafe impl Send for ComPtr {}
+
+impl ComPtr {
+    fn raw(&self) -> *mut c_void {
+        self.0
+    }
+
+    unsafe fn vtable_entry(&self, index: usize) -> *mut c_void {
+        let vtable = *(self.0 as *const *const *mut c_void);
+        *vtable.add(index)
+    }
+}
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    core::mem::transmute(self.vtable_entry(2));
+                release_fn(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+struct ComFactory1(ComPtr);
+
+impl ComFactory1 {
+    fn create() -> Option<Self> {
+        let mut raw: *mut c_void = null_mut();
+        let hr = unsafe { CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut raw) };
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        Some(Self(ComPtr(raw)))
+    }
+
+    fn enum_adapters1(&self, index: u32) -> Option<ComAdapter> {
+        let mut raw: *mut c_void = null_mut();
+        let hr = unsafe {
+            let func: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                core::mem::transmute(self.0.vtable_entry(12));
+            func(self.0.raw(), index, &mut raw)
+        };
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        Some(ComAdapter(ComPtr(raw)))
+    }
+}
+
+struct ComAdapter(ComPtr);
+
+impl ComAdapter {
+    fn enum_outputs(&self, index: u32) -> Option<ComOutput> {
+        let mut raw: *mut c_void = null_mut();
+        let hr = unsafe {
+            let func: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+                core::mem::transmute(self.0.vtable_entry(7));
+            func(self.0.raw(), index, &mut raw)
+        };
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        Some(ComOutput(ComPtr(raw)))
+    }
+}
+
+struct ComOutput(ComPtr);
+
+impl ComOutput {
+    fn get_desc(&self) -> Option<DXGI_OUTPUT_DESC> {
+        let mut desc: DXGI_OUTPUT_DESC = unsafe { zeroed() };
+        let hr = unsafe {
+            let func: unsafe extern "system" fn(*mut c_void, *mut DXGI_OUTPUT_DESC) -> i32 =
+                core::mem::transmute(self.0.vtable_entry(7));
+            func(self.0.raw(), &mut desc)
+        };
+        if hr < 0 {
+            return None;
+        }
+        Some(desc)
+    }
+
+    fn wait_for_vblank(&self) -> i32 {
+        unsafe {
+            let func: unsafe extern "system" fn(*mut c_void) -> i32 =
+                core::mem::transmute(self.0.vtable_entry(10));
+            func(self.0.raw())
+        }
+    }
+}
+
+struct DxgiOutputCache {
+    outputs: HashMap<usize, ComOutput>,
+    last_enum_failure: Option<Instant>,
+    last_vblank: Option<(usize, Instant)>,
+}
+
+impl DxgiOutputCache {
+    fn new() -> Self {
+        Self {
+            outputs: HashMap::new(),
+            last_enum_failure: None,
+            last_vblank: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.outputs.clear();
+        self.last_enum_failure = None;
+        self.last_vblank = None;
+    }
+
+    fn refresh(&mut self, target_hmonitor: usize, now: Instant) {
+        if let Some(failed_at) = self.last_enum_failure {
+            if now.saturating_duration_since(failed_at)
+                < Duration::from_secs(DXGI_ENUM_FAILURE_COOLDOWN_SECS)
+            {
+                return;
+            }
+        }
+        let factory = match ComFactory1::create() {
+            Some(f) => f,
+            None => {
+                self.last_enum_failure = Some(now);
+                return;
+            }
+        };
+        let mut found = HashMap::new();
+        let mut adapter_index = 0u32;
+        while let Some(adapter) = factory.enum_adapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Some(output) = adapter.enum_outputs(output_index) {
+                if let Some(desc) = output.get_desc() {
+                    if desc.attached_to_desktop != 0 && !desc.monitor.is_null() {
+                        found.insert(desc.monitor as usize, output);
+                    }
+                }
+                output_index += 1;
+            }
+            adapter_index += 1;
+        }
+        if found.is_empty() || !found.contains_key(&target_hmonitor) {
+            self.last_enum_failure = Some(now);
+        } else {
+            self.last_enum_failure = None;
+        }
+        if !found.is_empty() {
+            self.outputs = found;
+        }
+    }
+}
+
+pub struct DxgiVBlankPacer {
+    fallback: Win32FramePacer,
+    cache: Mutex<DxgiOutputCache>,
+}
+
+impl DxgiVBlankPacer {
+    pub fn new() -> Self {
+        Self {
+            fallback: Win32FramePacer::new(),
+            cache: Mutex::new(DxgiOutputCache::new()),
+        }
+    }
+}
+
+impl Default for DxgiVBlankPacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramePacer for DxgiVBlankPacer {
+    fn wait_until(&self, deadline: Instant) {
+        self.fallback.wait_until(deadline);
+    }
+
+    fn wait_for_vblank(
+        &self,
+        hmonitor: usize,
+        last_frame: Instant,
+        fallback_deadline: Instant,
+        period: Duration,
+        phase_offset: Duration,
+        is_first_frame: bool,
+    ) -> bool {
+        if hmonitor == 0 {
+            self.fallback.wait_until(fallback_deadline);
+            return false;
+        }
+
+        let vblank_now = {
+            let mut guard = match self.cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if !guard.outputs.contains_key(&hmonitor) {
+                guard.refresh(hmonitor, Instant::now());
+            }
+            let hr = match guard.outputs.get(&hmonitor) {
+                Some(output) => output.wait_for_vblank(),
+                None => {
+                    drop(guard);
+                    self.fallback.wait_until(fallback_deadline);
+                    return false;
+                }
+            };
+            if hr < 0 {
+                guard.invalidate();
+                drop(guard);
+                self.fallback.wait_until(fallback_deadline);
+                return false;
+            }
+            let mut now = Instant::now();
+            if is_first_frame {
+                let min_interval = period.mul_f64(VBLANK_MIN_INTERVAL_RATIO);
+                if let Some((prev_hmon, prev_ts)) = guard.last_vblank {
+                    if prev_hmon == hmonitor
+                        && now.saturating_duration_since(prev_ts) < min_interval
+                    {
+                        let hr2 = match guard.outputs.get(&hmonitor) {
+                            Some(output) => output.wait_for_vblank(),
+                            None => {
+                                drop(guard);
+                                self.fallback.wait_until(fallback_deadline);
+                                return false;
+                            }
+                        };
+                        if hr2 < 0 {
+                            guard.invalidate();
+                            drop(guard);
+                            self.fallback.wait_until(fallback_deadline);
+                            return false;
+                        }
+                        now = Instant::now();
+                        if now.saturating_duration_since(prev_ts) < min_interval {
+                            drop(guard);
+                            self.fallback.wait_until(fallback_deadline);
+                            return false;
+                        }
+                    }
+                }
+                guard.last_vblank = Some((hmonitor, now));
+            } else {
+                match guard.last_vblank {
+                    Some((prev_hmon, ts)) if prev_hmon == hmonitor => {
+                        let min_interval = period.mul_f64(VBLANK_MIN_INTERVAL_RATIO);
+                        if now.saturating_duration_since(ts) < min_interval {
+                            drop(guard);
+                            self.fallback.wait_until(fallback_deadline);
+                            return false;
+                        }
+                        guard.last_vblank = Some((hmonitor, now));
+                    }
+                    _ => {
+                        let min_elapsed = period.mul_f64(VBLANK_MIN_ELAPSED_RATIO);
+                        guard.last_vblank = Some((hmonitor, now));
+                        if now.saturating_duration_since(last_frame) < min_elapsed {
+                            drop(guard);
+                            self.fallback.wait_until(fallback_deadline);
+                            return false;
+                        }
+                    }
+                }
+            }
+            now
+        };
+
+        if !phase_offset.is_zero() {
+            self.fallback.wait_until(vblank_now + phase_offset);
+        }
+
+        true
+    }
+}
+
+pub fn query_wheel_scroll_lines() -> u32 {
+    let mut lines: u32 = DEFAULT_WHEEL_LINES;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            (&mut lines as *mut u32) as LPVOID,
+            0,
+        )
+    };
+    if ok != 0 && lines != 0 && lines != u32::MAX {
+        lines.clamp(MIN_WHEEL_LINES, MAX_WHEEL_LINES)
+    } else {
+        DEFAULT_WHEEL_LINES
+    }
+}
+
+pub struct Win32WheelLinesProvider {
+    cache: Mutex<Option<(u32, Instant)>>,
+}
+
+impl Win32WheelLinesProvider {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn wheel_lines_at<F>(&self, now: Instant, query: F) -> u32
+    where
+        F: FnOnce() -> u32,
+    {
+        let ttl = Duration::from_secs(WHEEL_LINES_CACHE_TTL_SECS);
+        {
+            let guard = match self.cache.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((lines, cached_at)) = *guard {
+                if now.saturating_duration_since(cached_at) < ttl {
+                    return lines;
+                }
+            }
+        }
+
+        let raw = query();
+        let clamped = if raw == 0 || raw == u32::MAX {
+            DEFAULT_WHEEL_LINES
+        } else {
+            raw.clamp(MIN_WHEEL_LINES, MAX_WHEEL_LINES)
+        };
+
+        let mut guard = match self.cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((lines, cached_at)) = *guard {
+            if now.saturating_duration_since(cached_at) < ttl {
+                return lines;
+            }
+        }
+        *guard = Some((clamped, now));
+        clamped
+    }
+}
+
+impl Default for Win32WheelLinesProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WheelLinesProvider for Win32WheelLinesProvider {
+    fn wheel_lines(&self) -> u32 {
+        self.wheel_lines_at(Instant::now(), query_wheel_scroll_lines)
+    }
+}
+
 pub fn detect_display_refresh_hz() -> u32 {
     let mut dm: DEVMODEW = unsafe { zeroed() };
     dm.dm_size = size_of::<DEVMODEW>() as u16;
@@ -898,6 +1304,12 @@ impl DisplayRefreshProvider for CachedMonitorRefreshProvider {
         let hmon = monitor_handle_at_point(x, y)?;
         self.refresh_hz_for_monitor_at(hmon, Instant::now(), query_monitor_refresh_hz)
     }
+
+    fn monitor_and_hz_at_point(&self, x: i32, y: i32) -> Option<(usize, u32)> {
+        let hmon = monitor_handle_at_point(x, y)?;
+        let hz = self.refresh_hz_for_monitor_at(hmon, Instant::now(), query_monitor_refresh_hz)?;
+        Some((hmon, hz))
+    }
 }
 
 pub fn get_cursor_pos() -> Option<POINT> {
@@ -989,6 +1401,7 @@ mod tests {
         assert_eq!(size_of::<ICONINFO>(), 32);
         assert_eq!(size_of::<RECT>(), 16);
         assert_eq!(size_of::<MONITORINFOEXW>(), 104);
+        assert_eq!(size_of::<DXGI_OUTPUT_DESC>(), 96);
     }
 
     #[test]
@@ -1078,6 +1491,18 @@ mod tests {
     }
 
     #[test]
+    fn elevate_process_priority_sets_above_normal_class() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetPriorityClass(h_process: HANDLE) -> u32;
+        }
+
+        elevate_process_priority();
+        let priority_class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        assert_eq!(priority_class, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
+    #[test]
     fn elevate_current_thread_priority_sets_highest_priority() {
         #[link(name = "kernel32")]
         extern "system" {
@@ -1148,5 +1573,365 @@ mod tests {
         );
         assert!(avg < 1000.0);
         assert!(short_overshoot_us < 1000.0);
+    }
+
+    #[test]
+    fn wheel_lines_provider_caches_and_clamps_values() {
+        let provider = Win32WheelLinesProvider::new();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        let first = provider.wheel_lines_at(t0, || {
+            calls += 1;
+            7
+        });
+        assert_eq!(first, 7);
+        assert_eq!(calls, 1);
+
+        let cached = provider.wheel_lines_at(t0 + Duration::from_secs(1), || {
+            calls += 1;
+            1
+        });
+        assert_eq!(cached, 7);
+        assert_eq!(calls, 1);
+
+        let expired = provider.wheel_lines_at(t0 + Duration::from_secs(WHEEL_LINES_CACHE_TTL_SECS), || {
+            calls += 1;
+            u32::MAX
+        });
+        assert_eq!(expired, DEFAULT_WHEEL_LINES);
+        assert_eq!(calls, 2);
+
+        let clamped = provider.wheel_lines_at(
+            t0 + Duration::from_secs(WHEEL_LINES_CACHE_TTL_SECS * 2),
+            || {
+                calls += 1;
+                250
+            },
+        );
+        assert_eq!(clamped, MAX_WHEEL_LINES);
+        assert_eq!(calls, 3);
+
+        let live = query_wheel_scroll_lines();
+        println!("LIVE_WHEEL_SCROLL_LINES={live}");
+        assert!((MIN_WHEEL_LINES..=MAX_WHEEL_LINES).contains(&live));
+    }
+
+    #[test]
+    fn dxgi_wait_for_vblank_measures_attached_monitors() {
+        let factory = ComFactory1::create().expect("CreateDXGIFactory1 should succeed");
+        let mut tested = 0usize;
+        let mut adapter_index = 0u32;
+
+        while let Some(adapter) = factory.enum_adapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Some(output) = adapter.enum_outputs(output_index) {
+                if let Some(desc) = output.get_desc() {
+                    if desc.attached_to_desktop != 0 && !desc.monitor.is_null() {
+                        let hmon = desc.monitor as usize;
+                        let name_len = desc
+                            .device_name
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.device_name.len());
+                        let name = String::from_utf16_lossy(&desc.device_name[..name_len]);
+                        let hz = query_monitor_refresh_hz(hmon).unwrap_or(FALLBACK_REFRESH_HZ);
+                        let expected_ms = 1000.0 / (hz as f64);
+
+                        let warmup_hr = output.wait_for_vblank();
+                        assert!(warmup_hr >= 0, "warmup WaitForVBlank failed for {name}: 0x{warmup_hr:x}");
+
+                        let samples = 20usize;
+                        let mut durations_ms = Vec::with_capacity(samples);
+                        let mut prev = Instant::now();
+                        for _ in 0..samples {
+                            let hr = output.wait_for_vblank();
+                            let now = Instant::now();
+                            assert!(hr >= 0, "WaitForVBlank failed for {name}: 0x{hr:x}");
+                            durations_ms.push(now.saturating_duration_since(prev).as_secs_f64() * 1000.0);
+                            prev = now;
+                        }
+
+                        let sum: f64 = durations_ms.iter().sum();
+                        let avg = sum / durations_ms.len() as f64;
+                        let min = durations_ms.iter().copied().fold(f64::MAX, f64::min);
+                        let max = durations_ms.iter().copied().fold(0.0_f64, f64::max);
+                        let var: f64 = durations_ms
+                            .iter()
+                            .map(|v| (v - avg) * (v - avg))
+                            .sum::<f64>()
+                            / durations_ms.len() as f64;
+                        let sd = var.sqrt();
+                        println!(
+                            "DXGI_VBLANK_MS name={name} hmon=0x{hmon:x} hz={hz} expected={expected_ms:.3} avg={avg:.3} min={min:.3} max={max:.3} sd={sd:.3}"
+                        );
+                        assert!(avg > expected_ms * 0.5 && avg < expected_ms * 1.8);
+                        tested += 1;
+                    }
+                }
+                output_index += 1;
+            }
+            adapter_index += 1;
+        }
+
+        assert!(tested > 0, "expected at least one attached DXGI output");
+    }
+
+    #[test]
+    fn dxgi_vblank_pacer_with_phase_offset_measures_stable_intervals() {
+        let factory = ComFactory1::create().expect("CreateDXGIFactory1 should succeed");
+        let mut monitors: Vec<(usize, String, u32)> = Vec::new();
+        let mut adapter_index = 0u32;
+
+        while let Some(adapter) = factory.enum_adapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Some(output) = adapter.enum_outputs(output_index) {
+                if let Some(desc) = output.get_desc() {
+                    if desc.attached_to_desktop != 0 && !desc.monitor.is_null() {
+                        let hmon = desc.monitor as usize;
+                        let name_len = desc
+                            .device_name
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.device_name.len());
+                        let name = String::from_utf16_lossy(&desc.device_name[..name_len]);
+                        let hz = query_monitor_refresh_hz(hmon).unwrap_or(FALLBACK_REFRESH_HZ);
+                        monitors.push((hmon, name, hz));
+                    }
+                }
+                output_index += 1;
+            }
+            adapter_index += 1;
+        }
+
+        assert!(!monitors.is_empty(), "expected at least one attached DXGI output");
+
+        let results = thread::spawn(move || {
+            elevate_current_thread_priority();
+            let pacer = DxgiVBlankPacer::new();
+            let mut out = Vec::new();
+
+            for (hmon, name, hz) in monitors {
+                let period = Duration::from_nanos(1_000_000_000 / (hz.max(1) as u64));
+                for ratio in [0.78_f64, 0.85_f64] {
+                    let phase_offset = period.mul_f64(ratio);
+                    let mut last_frame = Instant::now();
+                    let mut locked_warmup = false;
+                    for i in 0..4 {
+                        let used = pacer.wait_for_vblank(
+                            hmon,
+                            last_frame,
+                            last_frame + period,
+                            period,
+                            phase_offset,
+                            i == 0,
+                        );
+                        last_frame = Instant::now();
+                        if used {
+                            locked_warmup = true;
+                        }
+                    }
+                    assert!(
+                        locked_warmup,
+                        "warmup failed to lock VBlank for {name} at ratio {ratio}"
+                    );
+
+                    let samples = 20usize;
+                    let mut intervals_ms = Vec::with_capacity(samples);
+                    for _ in 0..samples {
+                        let used = pacer.wait_for_vblank(
+                            hmon,
+                            last_frame,
+                            last_frame + period,
+                            period,
+                            phase_offset,
+                            false,
+                        );
+                        let now = Instant::now();
+                        assert!(used, "expected VBlank lock for {name} at ratio {ratio}");
+                        intervals_ms
+                            .push(now.saturating_duration_since(last_frame).as_secs_f64() * 1000.0);
+                        last_frame = now;
+                    }
+                    out.push((
+                        hmon,
+                        name.clone(),
+                        hz,
+                        ratio,
+                        phase_offset.as_secs_f64() * 1000.0,
+                        intervals_ms,
+                    ));
+                }
+            }
+            out
+        })
+        .join()
+        .expect("vblank pacer thread should finish");
+
+        for (hmon, name, hz, ratio, offset_ms, intervals_ms) in results {
+            let expected_ms = 1000.0 / (hz as f64);
+            let sum: f64 = intervals_ms.iter().sum();
+            let avg = sum / intervals_ms.len() as f64;
+            let min = intervals_ms.iter().copied().fold(f64::MAX, f64::min);
+            let max = intervals_ms.iter().copied().fold(0.0_f64, f64::max);
+            let var: f64 = intervals_ms
+                .iter()
+                .map(|v| (v - avg) * (v - avg))
+                .sum::<f64>()
+                / intervals_ms.len() as f64;
+            let sd = var.sqrt();
+            println!(
+                "DXGI_VBLANK_RATIO name={name} hmon=0x{hmon:x} hz={hz} ratio={ratio:.2} offset={offset_ms:.3} expected={expected_ms:.3} avg={avg:.3} min={min:.3} max={max:.3} sd={sd:.3}"
+            );
+            assert!(
+                (avg - expected_ms).abs() < 0.25,
+                "average interval {avg:.3}ms deviated from expected {expected_ms:.3}ms for {name} at ratio {ratio:.2}"
+            );
+            assert!(
+                max < expected_ms * 1.35,
+                "skipped VBlank detected: max {max:.3}ms vs expected {expected_ms:.3}ms for {name} at ratio {ratio:.2}"
+            );
+            assert!(
+                sd < 0.15,
+                "interval standard deviation {sd:.3}ms exceeded 0.15ms for {name} at ratio {ratio:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn dxgi_vblank_pacer_locks_first_frame_across_staggered_burst_offsets() {
+        let factory = ComFactory1::create().expect("CreateDXGIFactory1 should succeed");
+        let mut target: Option<(usize, String, u32)> = None;
+        let mut adapter_index = 0u32;
+
+        while let Some(adapter) = factory.enum_adapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Some(output) = adapter.enum_outputs(output_index) {
+                if let Some(desc) = output.get_desc() {
+                    if desc.attached_to_desktop != 0 && !desc.monitor.is_null() {
+                        let hmon = desc.monitor as usize;
+                        let name_len = desc
+                            .device_name
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.device_name.len());
+                        let name = String::from_utf16_lossy(&desc.device_name[..name_len]);
+                        let hz = query_monitor_refresh_hz(hmon).unwrap_or(FALLBACK_REFRESH_HZ);
+                        if name.contains("DISPLAY1") {
+                            target = Some((hmon, name, hz));
+                            break;
+                        }
+                        if target.is_none() {
+                            target = Some((hmon, name, hz));
+                        }
+                    }
+                }
+                output_index += 1;
+            }
+            if target.as_ref().is_some_and(|(_, n, _)| n.contains("DISPLAY1")) {
+                break;
+            }
+            adapter_index += 1;
+        }
+
+        let (hmon, name, hz) = target.expect("expected an attached DXGI output");
+        let expected_ms = 1000.0 / (hz as f64);
+
+        let results = thread::spawn(move || {
+            elevate_current_thread_priority();
+            let pacer = DxgiVBlankPacer::new();
+            let period = Duration::from_nanos(1_000_000_000 / (hz.max(1) as u64));
+            let phase_offset = period.mul_f64(0.78);
+
+            let warmup_sync = ComFactory1::create().expect("factory should succeed");
+            let mut sync_output: Option<ComOutput> = None;
+            let mut ai = 0u32;
+            while let Some(adapter) = warmup_sync.enum_adapters1(ai) {
+                let mut oi = 0u32;
+                while let Some(output) = adapter.enum_outputs(oi) {
+                    if let Some(desc) = output.get_desc() {
+                        if desc.monitor as usize == hmon {
+                            sync_output = Some(output);
+                            break;
+                        }
+                    }
+                    oi += 1;
+                }
+                if sync_output.is_some() {
+                    break;
+                }
+                ai += 1;
+            }
+            let sync_output = sync_output.expect("expected matching DXGI output");
+            assert!(sync_output.wait_for_vblank() >= 0);
+
+            let mut out = Vec::with_capacity(10);
+            for i in 0..10usize {
+                let offset_ms = (i as f64) * 0.6;
+                assert!(sync_output.wait_for_vblank() >= 0);
+                let sync_ts = Instant::now();
+                let burst_start =
+                    sync_ts + period * 2 + Duration::from_secs_f64(offset_ms / 1000.0);
+                pacer.wait_until(burst_start);
+
+                let used1 = pacer.wait_for_vblank(
+                    hmon,
+                    burst_start,
+                    burst_start + period,
+                    period,
+                    phase_offset,
+                    true,
+                );
+                let t1 = Instant::now();
+                let used2 = pacer.wait_for_vblank(
+                    hmon,
+                    t1,
+                    t1 + period,
+                    period,
+                    phase_offset,
+                    false,
+                );
+                let t2 = Instant::now();
+                let used3 = pacer.wait_for_vblank(
+                    hmon,
+                    t2,
+                    t2 + period,
+                    period,
+                    phase_offset,
+                    false,
+                );
+                let t3 = Instant::now();
+
+                out.push((
+                    offset_ms,
+                    used1,
+                    used2,
+                    used3,
+                    t1.saturating_duration_since(burst_start).as_secs_f64() * 1000.0,
+                    t2.saturating_duration_since(t1).as_secs_f64() * 1000.0,
+                    t3.saturating_duration_since(t2).as_secs_f64() * 1000.0,
+                ));
+            }
+            out
+        })
+        .join()
+        .expect("staggered burst thread should finish");
+
+        for (offset_ms, used1, used2, used3, f1_ms, dt12_ms, dt23_ms) in results {
+            println!(
+                "STAGGER_BURST name={name} hz={hz} offset={offset_ms:.1} used=({used1},{used2},{used3}) f1_wait={f1_ms:.3} dt12={dt12_ms:.3} dt23={dt23_ms:.3}"
+            );
+            assert!(used1, "frame 1 failed to lock VBlank at offset {offset_ms:.1}ms");
+            assert!(used2, "frame 2 failed to lock VBlank at offset {offset_ms:.1}ms");
+            assert!(used3, "frame 3 failed to lock VBlank at offset {offset_ms:.1}ms");
+            assert!(
+                dt12_ms > expected_ms * 0.85 && dt12_ms < expected_ms * 1.15,
+                "offset {offset_ms:.1}ms dt12={dt12_ms:.3}ms outside expected {expected_ms:.3}ms"
+            );
+            assert!(
+                dt23_ms > expected_ms * 0.85 && dt23_ms < expected_ms * 1.15,
+                "offset {offset_ms:.1}ms dt23={dt23_ms:.3}ms outside expected {expected_ms:.3}ms"
+            );
+        }
     }
 }
