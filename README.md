@@ -1,3 +1,5 @@
+<img src="assets/icon.png" alt="SmoothScroll icon" width="72" height="72" />
+
 # SmoothScroll
 
 Native Windows system tray utility in Rust that brings macOS Chrome style smooth scrolling with velocity inertia to Chromium browsers and selected Windows apps.
