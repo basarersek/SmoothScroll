@@ -2,7 +2,7 @@ use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,8 @@ pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 
 pub const GA_ROOT: u32 = 2;
 pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const TOKEN_QUERY: u32 = 0x0008;
+const TOKEN_ELEVATION_CLASS: u32 = 20;
 pub const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
 
 pub const VK_SHIFT: i32 = 0x10;
@@ -107,12 +109,12 @@ pub const NIF_TIP: u32 = 0x0000_0004;
 pub const MF_STRING: u32 = 0x0000_0000;
 pub const MF_GRAYED: u32 = 0x0000_0001;
 pub const MF_SEPARATOR: u32 = 0x0000_0800;
+pub const MF_CHECKED: u32 = 0x0000_0008;
 
 pub const TPM_LEFTALIGN: u32 = 0x0000;
 pub const TPM_BOTTOMALIGN: u32 = 0x0020;
 pub const TPM_RIGHTBUTTON: u32 = 0x0002;
 
-pub const SW_SHOWNORMAL: i32 = 1;
 pub const IMAGE_ICON: u32 = 1;
 pub const LR_DEFAULTCOLOR: u32 = 0;
 pub const SM_CXSMICON: i32 = 49;
@@ -436,6 +438,18 @@ extern "system" {
     ) -> BOOL;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(process: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
+    fn GetTokenInformation(
+        token: HANDLE,
+        class: u32,
+        info: LPVOID,
+        info_len: u32,
+        return_len: *mut u32,
+    ) -> BOOL;
+}
+
 #[link(name = "dxgi")]
 extern "system" {
     pub fn CreateDXGIFactory1(riid: *const GUID, pp_factory: *mut *mut c_void) -> i32;
@@ -444,14 +458,6 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NOTIFYICONDATAW) -> BOOL;
-    pub fn ShellExecuteW(
-        hwnd: HWND,
-        lp_operation: LPCWSTR,
-        lp_file: LPCWSTR,
-        lp_parameters: LPCWSTR,
-        lp_directory: LPCWSTR,
-        n_show_cmd: i32,
-    ) -> HINSTANCE;
 }
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -531,6 +537,9 @@ impl Drop for SingleInstanceGuard {
         }
     }
 }
+
+pub const ACTIVE_ICON_RESOURCE_ID: u16 = 1;
+pub const PAUSED_ICON_RESOURCE_ID: u16 = 2;
 
 pub struct OwnedIcon(HICON);
 
@@ -1247,6 +1256,39 @@ pub fn window_pid_at_point(x: i32, y: i32) -> Option<u32> {
     }
 }
 
+pub fn accepts_injected_input(pid: u32) -> bool {
+    static IS_SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
+    let is_self_elevated =
+        *IS_SELF_ELEVATED.get_or_init(|| is_process_elevated(std::process::id()) == Some(true));
+    is_self_elevated || is_process_elevated(pid) == Some(false)
+}
+
+fn is_process_elevated(pid: u32) -> Option<bool> {
+    let mut token: HANDLE = null_mut();
+    let mut elevation: u32 = 0;
+    let mut len: u32 = 0;
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let is_open = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+        CloseHandle(process);
+        if !is_open {
+            return None;
+        }
+        let is_known = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elevation as *mut u32).cast(),
+            size_of::<u32>() as u32,
+            &mut len,
+        ) != 0;
+        CloseHandle(token);
+        is_known.then_some(elevation != 0)
+    }
+}
+
 pub fn query_process_image_path(pid: u32) -> Option<String> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
@@ -1273,21 +1315,6 @@ pub fn query_process_image_path(pid: u32) -> Option<String> {
         CloseHandle(process);
     }
     result
-}
-
-pub fn open_file_shell(path: &str) {
-    let op = to_wide_null("open");
-    let file = to_wide_null(path);
-    unsafe {
-        ShellExecuteW(
-            null_mut(),
-            op.as_ptr(),
-            file.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1324,10 +1351,16 @@ mod tests {
     }
 
     #[test]
+    fn same_level_process_accepts_input_and_missing_one_does_not() {
+        assert!(accepts_injected_input(std::process::id()));
+        assert_eq!(is_process_elevated(u32::MAX), None);
+    }
+
+    #[test]
     fn loads_embedded_tray_icons() {
-        assert!(OwnedIcon::load_small(1).is_some());
-        assert!(OwnedIcon::load_small(2).is_some());
-        assert!(OwnedIcon::load_small(3).is_none());
+        assert!(OwnedIcon::load_small(ACTIVE_ICON_RESOURCE_ID).is_some());
+        assert!(OwnedIcon::load_small(PAUSED_ICON_RESOURCE_ID).is_some());
+        assert!(OwnedIcon::load_small(u16::MAX).is_none());
     }
 
     #[test]

@@ -1,7 +1,10 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{env, fs};
 
 const ICONS: [(u16, &str); 2] = [(1, "assets/icon.ico"), (2, "assets/icon_paused.ico")];
+const MANIFEST: &str = "assets/app.manifest";
+const MANIFEST_ID: u16 = 1;
+const RT_MANIFEST: u16 = 24;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const LANG_EN_US: u16 = 0x0409;
@@ -15,15 +18,21 @@ fn main() {
 
     let mut next_image_id = 1;
     for (group_id, path) in ICONS {
-        println!("cargo:rerun-if-changed={path}");
-        let ico = fs::read(Path::new(path)).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+        let ico = read_asset(path);
         push_icon(&mut res, group_id, &ico, &mut next_image_id);
     }
 
+    push_resource(&mut res, RT_MANIFEST, MANIFEST_ID, LANG_EN_US, &read_asset(MANIFEST));
+
     let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR is not set");
-    let out = PathBuf::from(out_dir).join("icons.res");
-    fs::write(&out, res).expect("cannot write icon resources");
+    let out = PathBuf::from(out_dir).join("app.res");
+    fs::write(&out, res).expect("cannot write app resources");
     println!("cargo:rustc-link-arg={}", out.display());
+}
+
+fn read_asset(path: &str) -> Vec<u8> {
+    println!("cargo:rerun-if-changed={path}");
+    fs::read(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"))
 }
 
 fn push_icon(res: &mut Vec<u8>, group_id: u16, ico: &[u8], next_image_id: &mut u16) {

@@ -91,15 +91,6 @@ impl ScrollRuntime {
         self.enabled.load(Ordering::Acquire)
     }
 
-    pub fn toggle_enabled(&self) -> bool {
-        let previous = self.enabled.fetch_xor(true, Ordering::AcqRel);
-        let next = !previous;
-        if !next {
-            self.on_cancel_momentum();
-        }
-        next
-    }
-
     pub fn effective_hz(&self) -> u32 {
         let guard = match self.state.lock() {
             Ok(g) => g,

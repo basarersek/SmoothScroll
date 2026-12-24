@@ -38,7 +38,29 @@ pub const MIN_VBLANK_PHASE_RATIO: f64 = 0.0;
 pub const MAX_VBLANK_PHASE_RATIO: f64 = 0.88;
 const DEFAULT_VBLANK_PHASE_RATIO: f64 = 0.75;
 const CONFIG_FILE_NAME: &str = "config.json";
-const DEFAULT_TARGET_EXE: &str = r"C:\Program Files\imput\Helium\Application\chrome.exe";
+const TEMP_FILE_EXTENSION: &str = "json.tmp";
+const DEFAULT_TARGET_EXES: [&str; 4] = ["chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppFilterMode {
+    OnlyListed,
+    AllExceptListed,
+}
+
+impl AppFilterMode {
+    const ALL: [Self; 2] = [Self::OnlyListed, Self::AllExceptListed];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::OnlyListed => "only_listed",
+            Self::AllExceptListed => "all_except_listed",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScrollConfig {
@@ -64,7 +86,9 @@ pub struct ScrollConfig {
     pub vblank_phase_ratio: f64,
     pub normalize_wheel_lines: bool,
     pub config_poll_ms: u64,
+    pub app_filter: AppFilterMode,
     pub target_exe_paths: Vec<String>,
+    pub excluded_exe_paths: Vec<String>,
 }
 
 impl Default for ScrollConfig {
@@ -92,7 +116,9 @@ impl Default for ScrollConfig {
             vblank_phase_ratio: DEFAULT_VBLANK_PHASE_RATIO,
             normalize_wheel_lines: true,
             config_poll_ms: 500,
-            target_exe_paths: vec![DEFAULT_TARGET_EXE.to_string()],
+            app_filter: AppFilterMode::OnlyListed,
+            target_exe_paths: DEFAULT_TARGET_EXES.map(String::from).to_vec(),
+            excluded_exe_paths: Vec::new(),
         }
     }
 }
@@ -173,10 +199,25 @@ impl ScrollConfig {
             MAX_VBLANK_PHASE_RATIO,
         );
         self.config_poll_ms = self.config_poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS);
-        self.target_exe_paths
-            .retain(|path| !path.trim().is_empty());
+        for apps in [&mut self.target_exe_paths, &mut self.excluded_exe_paths] {
+            apps.retain(|path| !path.trim().is_empty());
+        }
 
         self
+    }
+
+    pub fn listed_apps(&self) -> &[String] {
+        match self.app_filter {
+            AppFilterMode::OnlyListed => &self.target_exe_paths,
+            AppFilterMode::AllExceptListed => &self.excluded_exe_paths,
+        }
+    }
+
+    pub fn listed_apps_mut(&mut self) -> &mut Vec<String> {
+        match self.app_filter {
+            AppFilterMode::OnlyListed => &mut self.target_exe_paths,
+            AppFilterMode::AllExceptListed => &mut self.excluded_exe_paths,
+        }
     }
 
     pub fn from_json_str(text: &str) -> Result<Self, String> {
@@ -274,29 +315,24 @@ impl ScrollConfig {
         if let Some(v) = root.get("config_poll_ms").and_then(JsonValue::as_u64) {
             cfg.config_poll_ms = v;
         }
-        if let Some(arr) = root.get("target_exe_paths").and_then(JsonValue::as_array) {
-            let mut paths = Vec::new();
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    if !s.trim().is_empty() {
-                        paths.push(s.to_string());
-                    }
-                }
-            }
+        if let Some(mode) = root
+            .get("app_filter")
+            .and_then(JsonValue::as_str)
+            .and_then(AppFilterMode::from_key)
+        {
+            cfg.app_filter = mode;
+        }
+        if let Some(paths) = read_strings(&root, "target_exe_paths") {
             cfg.target_exe_paths = paths;
+        }
+        if let Some(paths) = read_strings(&root, "excluded_exe_paths") {
+            cfg.excluded_exe_paths = paths;
         }
 
         Ok(cfg.validated())
     }
 
     pub fn to_json_string(&self) -> String {
-        let paths = self
-            .target_exe_paths
-            .iter()
-            .cloned()
-            .map(JsonValue::String)
-            .collect();
-
         let obj = JsonValue::Object(vec![
             ("enabled".to_string(), JsonValue::Bool(self.enabled)),
             (
@@ -377,7 +413,18 @@ impl ScrollConfig {
                 "config_poll_ms".to_string(),
                 JsonValue::Integer(self.config_poll_ms as i64),
             ),
-            ("target_exe_paths".to_string(), JsonValue::Array(paths)),
+            (
+                "app_filter".to_string(),
+                JsonValue::String(self.app_filter.key().to_string()),
+            ),
+            (
+                "target_exe_paths".to_string(),
+                strings_to_json(&self.target_exe_paths),
+            ),
+            (
+                "excluded_exe_paths".to_string(),
+                strings_to_json(&self.excluded_exe_paths),
+            ),
         ]);
 
         let mut text = obj.to_pretty_string();
@@ -392,6 +439,21 @@ impl ScrollConfig {
             self.target_hz.clamp(MIN_TARGET_HZ, MAX_TARGET_HZ)
         }
     }
+}
+
+fn read_strings(root: &JsonValue, key: &str) -> Option<Vec<String>> {
+    let items = root.get(key)?.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .map(String::from)
+            .collect(),
+    )
+}
+
+fn strings_to_json(items: &[String]) -> JsonValue {
+    JsonValue::Array(items.iter().cloned().map(JsonValue::String).collect())
 }
 
 fn sanitize_f64(value: f64, fallback: f64, min: f64, max: f64) -> f64 {
@@ -435,13 +497,11 @@ pub fn save(path: &Path, config: &ScrollConfig) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(path, validated.to_json_string())
-}
-
-pub fn reset_to_defaults(path: &Path) -> io::Result<ScrollConfig> {
-    let defaults = ScrollConfig::default();
-    save(path, &defaults)?;
-    Ok(defaults)
+    let temp_path = path.with_extension(TEMP_FILE_EXTENSION);
+    fs::write(&temp_path, validated.to_json_string())?;
+    fs::rename(&temp_path, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temp_path);
+    })
 }
 
 pub struct ConfigWatcher {
@@ -451,9 +511,9 @@ pub struct ConfigWatcher {
 }
 
 impl ConfigWatcher {
-    pub fn spawn<F>(path: PathBuf, initial_poll_ms: u64, on_reload: F) -> Self
+    pub fn spawn<F>(path: PathBuf, initial_poll_ms: u64, on_change: F) -> Self
     where
-        F: Fn(ScrollConfig) + Send + 'static,
+        F: Fn() -> u64 + Send + 'static,
     {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let wake_pair = Arc::new((Mutex::new(()), Condvar::new()));
@@ -480,10 +540,7 @@ impl ConfigWatcher {
                 let current_mtime = read_mtime(&path);
                 if current_mtime.is_some() && current_mtime != last_mtime {
                     last_mtime = current_mtime;
-                    if let Some(cfg) = load_existing(&path) {
-                        poll_ms = cfg.config_poll_ms.clamp(MIN_POLL_MS, MAX_POLL_MS);
-                        on_reload(cfg);
-                    }
+                    poll_ms = on_change().clamp(MIN_POLL_MS, MAX_POLL_MS);
                 }
             }
         });
@@ -642,6 +699,36 @@ mod tests {
     }
 
     #[test]
+    fn old_settings_keep_filtering_by_their_list() {
+        let cfg = ScrollConfig::from_json_str(r#"{"target_exe_paths": ["a.exe"]}"#)
+            .expect("should parse");
+        assert_eq!(cfg.app_filter, AppFilterMode::OnlyListed);
+        assert_eq!(cfg.listed_apps(), ["a.exe"]);
+    }
+
+    #[test]
+    fn each_filter_mode_keeps_its_own_list() {
+        let mut cfg = ScrollConfig::default();
+        let targets = cfg.target_exe_paths.clone();
+        cfg.app_filter = AppFilterMode::AllExceptListed;
+        assert!(cfg.listed_apps().is_empty());
+        cfg.listed_apps_mut().push("game.exe".to_string());
+
+        let mut loaded =
+            ScrollConfig::from_json_str(&cfg.to_json_string()).expect("round trip should parse");
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.listed_apps(), ["game.exe"]);
+        loaded.app_filter = AppFilterMode::OnlyListed;
+        assert_eq!(loaded.listed_apps(), targets);
+    }
+
+    #[test]
+    fn unknown_filter_mode_falls_back_to_the_list() {
+        let cfg = ScrollConfig::from_json_str(r#"{"app_filter": "surprise"}"#).expect("parses");
+        assert_eq!(cfg.app_filter, AppFilterMode::OnlyListed);
+    }
+
+    #[test]
     fn resolves_hz_with_clamping() {
         let mut cfg = ScrollConfig::default();
         assert_eq!(cfg.resolve_hz(165), 165);
@@ -665,8 +752,8 @@ mod tests {
         let fallback = load_or_create(&path);
         assert_eq!(fallback, ScrollConfig::default());
 
-        let reset = reset_to_defaults(&path).expect("reset succeeds");
-        assert_eq!(reset, ScrollConfig::default());
+        save(&path, &ScrollConfig::default()).expect("save succeeds");
+        assert!(!path.with_extension(TEMP_FILE_EXTENSION).exists());
         let reloaded = load_existing(&path).expect("reloaded succeeds");
         assert_eq!(reloaded, ScrollConfig::default());
 

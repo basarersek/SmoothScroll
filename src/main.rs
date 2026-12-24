@@ -2,12 +2,18 @@
 
 mod config;
 mod engine_loop;
+mod feel;
 mod json;
 mod physics;
 mod process_filter;
+mod registry;
+mod settings;
+mod settings_window;
+mod startup;
 mod traits;
 mod tray;
 mod win32;
+mod win32_ui;
 
 use core::mem::zeroed;
 use core::ptr::null_mut;
@@ -18,6 +24,9 @@ use std::time::Instant;
 use config::ConfigWatcher;
 use engine_loop::ScrollRuntime;
 use process_filter::ProcessTargetMatcher;
+use settings::SettingsStore;
+use settings_window::SettingsWindow;
+use startup::StartupEntry;
 use tray::TrayController;
 use win32::{
     CachedMonitorRefreshProvider, CallNextHookEx, DispatchMessageW, DxgiVBlankPacer, GetMessageW,
@@ -78,12 +87,16 @@ fn main() {
 
     let _instance_guard = match SingleInstanceGuard::acquire(MUTEX_NAME) {
         Some(guard) => guard,
-        None => return,
+        None => {
+            tray::show_settings_of_running_instance();
+            return;
+        }
     };
 
     win32::elevate_process_priority();
 
     let config_path = config::default_config_path();
+    let is_first_run = !config_path.exists();
     let initial_config = config::load_or_create(&config_path);
     let initial_poll_ms = initial_config.config_poll_ms;
     let initial_monitor = win32::get_cursor_pos()
@@ -94,7 +107,10 @@ fn main() {
     let initial_hmonitor = initial_monitor.map(|(hmon, _)| hmon).unwrap_or(0);
 
     let emitter = Arc::new(Win32ScrollEmitter);
-    let matcher = Arc::new(ProcessTargetMatcher::new(&initial_config.target_exe_paths));
+    let matcher = Arc::new(ProcessTargetMatcher::new(
+        initial_config.app_filter,
+        initial_config.listed_apps(),
+    ));
     let modifiers = Arc::new(Win32ModifierProvider);
     let refresh_provider = Arc::new(CachedMonitorRefreshProvider::new());
     let wheel_lines_provider = Arc::new(Win32WheelLinesProvider::new());
@@ -120,21 +136,31 @@ fn main() {
     });
 
     let mouse_hook = MouseHook::install(low_level_mouse_proc);
+    let store = Arc::new(SettingsStore::new(
+        Arc::clone(&runtime),
+        matcher,
+        config_path.clone(),
+    ));
+    let settings_window = Arc::new(SettingsWindow::new(Arc::clone(&store)));
     let tray = TrayController::create(
         Arc::clone(&runtime),
-        Arc::clone(&matcher),
-        config_path.clone(),
+        Arc::clone(&store),
+        Arc::clone(&settings_window),
     );
+    if let Some(notifier) = tray.as_ref().map(TrayController::notifier) {
+        store.observe(move || notifier.request_refresh());
+    }
+    if let Some(startup) = StartupEntry::for_current_exe() {
+        startup.repair_path();
+    }
+    if is_first_run {
+        settings_window.show();
+    }
 
-    let watcher_runtime = Arc::clone(&runtime);
-    let watcher_matcher = Arc::clone(&matcher);
-    let watcher_notifier = tray.as_ref().map(TrayController::notifier);
-    let watcher = ConfigWatcher::spawn(config_path, initial_poll_ms, move |new_cfg| {
-        watcher_matcher.update_targets(&new_cfg.target_exe_paths);
-        watcher_runtime.update_config(new_cfg);
-        if let Some(notifier) = watcher_notifier {
-            notifier.request_refresh();
-        }
+    let watched_store = Arc::clone(&store);
+    let watcher = ConfigWatcher::spawn(config_path, initial_poll_ms, move || {
+        watched_store.reload_from_disk();
+        watched_store.snapshot().config_poll_ms
     });
 
     let mut msg: MSG = unsafe { zeroed() };
@@ -150,6 +176,7 @@ fn main() {
     }
 
     drop(watcher);
+    let _ = store.save_pending();
     drop(mouse_hook);
     drop(tray);
     runtime.stop();

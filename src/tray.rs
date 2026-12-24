@@ -1,32 +1,32 @@
 use core::mem::{size_of, zeroed};
 use core::ptr::{null, null_mut};
-use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread;
 
-use crate::config::{self, ScrollConfig};
 use crate::engine_loop::ScrollRuntime;
-use crate::process_filter::ProcessTargetMatcher;
+use crate::settings::SettingsStore;
+use crate::settings_window::SettingsWindow;
+use crate::startup::StartupEntry;
 use crate::win32::{
     self, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, GetCursorPos, GetModuleHandleW, GetWindowLongPtrW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowLongPtrW, Shell_NotifyIconW, TrackPopupMenu, GWLP_USERDATA, HICON, HWND, LPARAM,
-    LRESULT, MF_GRAYED, MF_SEPARATOR, MF_STRING, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
+    LRESULT, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, POINT, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WNDCLASSEXW, WPARAM,
 };
+use crate::win32_ui;
 
 const TRAY_ICON_ID: u32 = 1;
-const ACTIVE_ICON_RESOURCE_ID: u16 = 1;
-const PAUSED_ICON_RESOURCE_ID: u16 = 2;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_REFRESH_TRAY: u32 = WM_APP + 2;
+const WM_SHOW_SETTINGS: u32 = WM_APP + 3;
 
 const CMD_TOGGLE: usize = 1001;
-const CMD_OPEN_CONFIG: usize = 1002;
-const CMD_RELOAD_CONFIG: usize = 1003;
-const CMD_RESET_DEFAULTS: usize = 1004;
+const CMD_SETTINGS: usize = 1002;
+const CMD_STARTUP: usize = 1003;
 const CMD_EXIT: usize = 1005;
 
 const WINDOW_CLASS_NAME: &str = "SmoothScrollTrayWindowClass";
@@ -38,9 +38,11 @@ struct TrayState {
     active_icon: win32::OwnedIcon,
     paused_icon: win32::OwnedIcon,
     runtime: Arc<ScrollRuntime>,
-    matcher: Arc<ProcessTargetMatcher>,
-    config_path: PathBuf,
+    store: Arc<SettingsStore>,
+    settings_window: Arc<SettingsWindow>,
+    startup: Option<StartupEntry>,
     icon_added: bool,
+    shown_enabled: bool,
 }
 
 impl TrayState {
@@ -73,6 +75,7 @@ impl TrayState {
     }
 
     fn add_icon(&mut self) {
+        self.shown_enabled = self.runtime.is_enabled();
         let mut nid = self.build_nid();
         if unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) } != 0 {
             self.icon_added = true;
@@ -80,6 +83,11 @@ impl TrayState {
     }
 
     fn refresh_icon(&mut self) {
+        let is_enabled = self.runtime.is_enabled();
+        if self.icon_added && self.shown_enabled == is_enabled {
+            return;
+        }
+        self.shown_enabled = is_enabled;
         let mut nid = self.build_nid();
         if self.icon_added {
             unsafe {
@@ -103,10 +111,12 @@ impl TrayState {
         }
     }
 
-    fn apply_config(&mut self, cfg: ScrollConfig) {
-        self.matcher.update_targets(&cfg.target_exe_paths);
-        self.runtime.update_config(cfg);
-        self.refresh_icon();
+    fn toggle_enabled(&self) {
+        self.store.update(|config| config.enabled = !config.enabled);
+        let store = Arc::clone(&self.store);
+        thread::spawn(move || {
+            let _ = store.save_pending();
+        });
     }
 
     fn show_context_menu(&self) {
@@ -129,18 +139,21 @@ impl TrayState {
 
         let w_status = win32::to_wide_null(&status_label);
         let w_toggle = win32::to_wide_null(toggle_label);
-        let w_open = win32::to_wide_null("Open Config");
-        let w_reload = win32::to_wide_null("Reload Config");
-        let w_reset = win32::to_wide_null("Reset Defaults");
+        let w_settings = win32::to_wide_null("Settings");
+        let w_startup = win32::to_wide_null("Start with Windows");
+        let startup_state = match &self.startup {
+            Some(startup) if startup.is_enabled() => MF_CHECKED,
+            Some(_) => 0,
+            None => MF_GRAYED,
+        };
         let w_exit = win32::to_wide_null("Exit");
 
         unsafe {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w_status.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_TOGGLE, w_toggle.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_OPEN_CONFIG, w_open.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG, w_reload.as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_RESET_DEFAULTS, w_reset.as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w_settings.as_ptr());
+            AppendMenuW(menu, MF_STRING | startup_state, CMD_STARTUP, w_startup.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, CMD_EXIT, w_exit.as_ptr());
 
@@ -161,28 +174,13 @@ impl TrayState {
         }
     }
 
-    fn handle_command(&mut self, cmd_id: usize) {
+    fn handle_command(&self, cmd_id: usize) {
         match cmd_id {
-            CMD_TOGGLE => {
-                self.runtime.toggle_enabled();
-                self.refresh_icon();
-            }
-            CMD_OPEN_CONFIG => {
-                if !self.config_path.exists() {
-                    let current = self.runtime.config_snapshot();
-                    let _ = config::save(&self.config_path, &current);
-                }
-                let path_str = self.config_path.to_string_lossy();
-                win32::open_file_shell(&path_str);
-            }
-            CMD_RELOAD_CONFIG => {
-                if let Some(cfg) = config::load_existing(&self.config_path) {
-                    self.apply_config(cfg);
-                }
-            }
-            CMD_RESET_DEFAULTS => {
-                if let Ok(defaults) = config::reset_to_defaults(&self.config_path) {
-                    self.apply_config(defaults);
+            CMD_TOGGLE => self.toggle_enabled(),
+            CMD_SETTINGS => self.settings_window.show(),
+            CMD_STARTUP => {
+                if let Some(startup) = &self.startup {
+                    startup.set_enabled(!startup.is_enabled());
                 }
             }
             CMD_EXIT => unsafe {
@@ -201,11 +199,11 @@ pub struct TrayController {
 impl TrayController {
     pub fn create(
         runtime: Arc<ScrollRuntime>,
-        matcher: Arc<ProcessTargetMatcher>,
-        config_path: PathBuf,
+        store: Arc<SettingsStore>,
+        settings_window: Arc<SettingsWindow>,
     ) -> Option<Self> {
-        let active_icon = win32::OwnedIcon::load_small(ACTIVE_ICON_RESOURCE_ID)?;
-        let paused_icon = win32::OwnedIcon::load_small(PAUSED_ICON_RESOURCE_ID)?;
+        let active_icon = win32::OwnedIcon::load_small(win32::ACTIVE_ICON_RESOURCE_ID)?;
+        let paused_icon = win32::OwnedIcon::load_small(win32::PAUSED_ICON_RESOURCE_ID)?;
 
         let h_instance = unsafe { GetModuleHandleW(null()) };
         let class_name = win32::to_wide_null(WINDOW_CLASS_NAME);
@@ -259,9 +257,11 @@ impl TrayController {
             active_icon,
             paused_icon,
             runtime,
-            matcher,
-            config_path,
+            store,
+            settings_window,
+            startup: StartupEntry::for_current_exe(),
             icon_added: false,
+            shown_enabled: false,
         });
         state.add_icon();
 
@@ -319,6 +319,15 @@ impl TrayNotifier {
     }
 }
 
+pub fn show_settings_of_running_instance() {
+    if let Some(hwnd) = win32_ui::find_window(WINDOW_CLASS_NAME, WINDOW_TITLE) {
+        win32_ui::let_other_process_take_focus();
+        unsafe {
+            PostMessageW(hwnd, WM_SHOW_SETTINGS, 0, 0);
+        }
+    }
+}
+
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -337,8 +346,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 let mouse_msg = (l_param as u32) & 0xFFFF;
                 match mouse_msg {
                     WM_LBUTTONUP => {
-                        state.runtime.toggle_enabled();
-                        state.refresh_icon();
+                        state.toggle_enabled();
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
                         state.show_context_menu();
@@ -349,6 +357,10 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             WM_REFRESH_TRAY => {
                 state.refresh_icon();
+                return 0;
+            }
+            WM_SHOW_SETTINGS => {
+                state.settings_window.show();
                 return 0;
             }
             WM_COMMAND => {

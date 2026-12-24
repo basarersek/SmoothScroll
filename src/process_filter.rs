@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use crate::config::AppFilterMode;
 use crate::traits::TargetWindowMatcher;
 use crate::win32;
 
@@ -15,6 +16,7 @@ struct NormalizedTarget {
 }
 
 struct MatcherState {
+    mode: AppFilterMode,
     targets: Vec<NormalizedTarget>,
     cache: HashMap<u32, (bool, Instant)>,
 }
@@ -24,21 +26,23 @@ pub struct ProcessTargetMatcher {
 }
 
 impl ProcessTargetMatcher {
-    pub fn new(target_paths: &[String]) -> Self {
+    pub fn new(mode: AppFilterMode, listed_apps: &[String]) -> Self {
         Self {
             state: Mutex::new(MatcherState {
-                targets: compile_targets(target_paths),
+                mode,
+                targets: compile_targets(listed_apps),
                 cache: HashMap::new(),
             }),
         }
     }
 
-    pub fn update_targets(&self, target_paths: &[String]) {
-        let compiled = compile_targets(target_paths);
+    pub fn update_filter(&self, mode: AppFilterMode, listed_apps: &[String]) {
+        let compiled = compile_targets(listed_apps);
         let mut guard = match self.state.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        guard.mode = mode;
         guard.targets = compiled;
         guard.cache.clear();
     }
@@ -64,7 +68,7 @@ impl ProcessTargetMatcher {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if guard.targets.is_empty() {
+            if guard.mode == AppFilterMode::OnlyListed && guard.targets.is_empty() {
                 return false;
             }
             if let Some(&(cached, cached_at)) = guard.cache.get(&pid) {
@@ -89,8 +93,10 @@ impl ProcessTargetMatcher {
 
         let matched = resolved_path
             .as_deref()
-            .map(|p| matches_any_target(p, &guard.targets))
-            .unwrap_or(false);
+            .is_some_and(|path| {
+                let is_listed = matches_any_target(path, &guard.targets);
+                is_listed == (guard.mode == AppFilterMode::OnlyListed)
+            });
 
         if guard.cache.len() >= MAX_PID_CACHE_ENTRIES {
             guard.cache.clear();
@@ -112,7 +118,7 @@ impl ProcessTargetMatcher {
 impl TargetWindowMatcher for ProcessTargetMatcher {
     fn is_target_at_point(&self, x: i32, y: i32) -> bool {
         match win32::window_pid_at_point(x, y) {
-            Some(pid) => self.is_pid_matched_with(pid, win32::query_process_image_path),
+            Some(pid) => self.is_pid_matched_with(pid, scrollable_process_path),
             None => false,
         }
     }
@@ -133,8 +139,39 @@ impl TargetWindowMatcher for ProcessTargetMatcher {
     }
 }
 
+fn scrollable_process_path(pid: u32) -> Option<String> {
+    if pid == std::process::id() || !win32::accepts_injected_input(pid) {
+        return None;
+    }
+    win32::query_process_image_path(pid)
+}
+
 pub fn normalize_windows_path(raw: &str) -> String {
     raw.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+pub fn add_target(targets: &mut Vec<String>, target: &str) {
+    let normalized = normalize_windows_path(target);
+    let is_known = targets.iter().any(|known| normalize_windows_path(known) == normalized);
+    if !is_known {
+        targets.push(target.trim().to_string());
+    }
+}
+
+pub fn addable_names(running_paths: &[String], targets: &[String]) -> Vec<String> {
+    let compiled = compile_targets(targets);
+    let mut names: Vec<String> = running_paths
+        .iter()
+        .filter(|path| !matches_any_target(path, &compiled))
+        .map(|path| file_name(path).to_string())
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup_by_key(|name| name.to_lowercase());
+    names
 }
 
 fn compile_targets(paths: &[String]) -> Vec<NormalizedTarget> {
@@ -154,7 +191,7 @@ fn compile_targets(paths: &[String]) -> Vec<NormalizedTarget> {
 
 fn matches_any_target(exe_path: &str, targets: &[NormalizedTarget]) -> bool {
     let normalized = normalize_windows_path(exe_path);
-    let filename = normalized.rsplit('\\').next().unwrap_or(normalized.as_str());
+    let filename = file_name(&normalized);
     targets.iter().any(|target| {
         if target.is_filename_only {
             filename == target.full_path
@@ -169,8 +206,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adds_each_target_once() {
+        let mut targets = vec!["Discord.exe".to_string()];
+        add_target(&mut targets, " discord.EXE ");
+        add_target(&mut targets, r"C:\Apps\a.exe");
+        assert_eq!(targets, ["Discord.exe", r"C:\Apps\a.exe"]);
+    }
+
+    #[test]
+    fn offers_only_running_apps_that_are_not_covered() {
+        let running = [r"C:\b\Zed.exe", r"C:\a\chrome.exe", r"C:\c\code.exe", r"D:\c\Code.exe"]
+            .map(String::from);
+        let targets = ["chrome.exe".to_string()];
+        assert_eq!(addable_names(&running, &targets), ["code.exe", "Zed.exe"]);
+    }
+
+    #[test]
     fn normalizes_case_and_slashes_and_rejects_other_chrome_paths() {
-        let matcher = ProcessTargetMatcher::new(&[
+        let matcher = ProcessTargetMatcher::new(AppFilterMode::OnlyListed, &[
             "C:/Program Files/imput/Helium/Application/chrome.exe".to_string(),
         ]);
 
@@ -187,7 +240,7 @@ mod tests {
 
     #[test]
     fn caches_pid_results_and_clears_above_limit() {
-        let matcher = ProcessTargetMatcher::new(&[
+        let matcher = ProcessTargetMatcher::new(AppFilterMode::OnlyListed, &[
             r"C:\Program Files\imput\Helium\Application\chrome.exe".to_string(),
         ]);
 
@@ -208,13 +261,16 @@ mod tests {
         }
         assert!(matcher.cache_len() <= MAX_PID_CACHE_ENTRIES);
 
-        matcher.update_targets(&[r"C:\Other\helium.exe".to_string()]);
+        matcher.update_filter(
+            AppFilterMode::OnlyListed,
+            &[r"C:\Other\helium.exe".to_string()],
+        );
         assert_eq!(matcher.cache_len(), 0);
     }
 
     #[test]
     fn expired_cache_entry_is_refreshed_after_ttl() {
-        let matcher = ProcessTargetMatcher::new(&[
+        let matcher = ProcessTargetMatcher::new(AppFilterMode::OnlyListed, &[
             r"C:\Program Files\imput\Helium\Application\chrome.exe".to_string(),
         ]);
         let t0 = Instant::now();
@@ -240,5 +296,31 @@ mod tests {
         );
         assert!(!refreshed);
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn all_except_listed_smooths_everything_else() {
+        let matcher =
+            ProcessTargetMatcher::new(AppFilterMode::AllExceptListed, &["Game.exe".to_string()]);
+        let path = |path: &str| Some(path.to_string());
+        assert!(matcher.is_pid_matched_with(1, |_| path(r"C:\Apps\notes.exe")));
+        assert!(!matcher.is_pid_matched_with(2, |_| path(r"C:\Games\game.exe")));
+        assert!(!matcher.is_pid_matched_with(3, |_| None));
+        assert!(!matcher.is_pid_matched_with(0, |_| path("a.exe")));
+    }
+
+    #[test]
+    fn empty_list_means_nothing_or_everything() {
+        let matcher = ProcessTargetMatcher::new(AppFilterMode::OnlyListed, &[]);
+        assert!(!matcher.is_pid_matched_with(1, |_| Some("a.exe".to_string())));
+        matcher.update_filter(AppFilterMode::AllExceptListed, &[]);
+        assert!(matcher.is_pid_matched_with(1, |_| Some("a.exe".to_string())));
+        matcher.update_filter(AppFilterMode::OnlyListed, &[]);
+        assert!(!matcher.is_pid_matched_with(1, |_| Some("a.exe".to_string())));
+    }
+
+    #[test]
+    fn own_windows_are_never_smoothed() {
+        assert_eq!(scrollable_process_path(std::process::id()), None);
     }
 }
