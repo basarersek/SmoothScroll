@@ -1,4 +1,4 @@
-<img src="assets/icon.png" alt="SmoothScroll icon" width="72" height="72" />
+<img src="assets/icon.svg" alt="SmoothScroll icon" width="72" height="72" />
 
 # SmoothScroll
 
