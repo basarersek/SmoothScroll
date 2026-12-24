@@ -20,9 +20,6 @@ pub type HHOOK = *mut c_void;
 pub type HINSTANCE = *mut c_void;
 pub type HMODULE = *mut c_void;
 pub type HICON = *mut c_void;
-pub type HBITMAP = *mut c_void;
-pub type HDC = *mut c_void;
-pub type HGDIOBJ = *mut c_void;
 pub type HMENU = *mut c_void;
 pub type HBRUSH = *mut c_void;
 pub type HCURSOR = *mut c_void;
@@ -116,8 +113,10 @@ pub const TPM_BOTTOMALIGN: u32 = 0x0020;
 pub const TPM_RIGHTBUTTON: u32 = 0x0002;
 
 pub const SW_SHOWNORMAL: i32 = 1;
-pub const DIB_RGB_COLORS: u32 = 0;
-pub const BI_RGB: u32 = 0;
+pub const IMAGE_ICON: u32 = 1;
+pub const LR_DEFAULTCOLOR: u32 = 0;
+pub const SM_CXSMICON: i32 = 49;
+pub const SM_CYSMICON: i32 = 50;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -303,36 +302,6 @@ pub struct DEVMODEW {
     pub dm_panning_height: u32,
 }
 
-#[repr(C)]
-pub struct BITMAPINFOHEADER {
-    pub bi_size: u32,
-    pub bi_width: i32,
-    pub bi_height: i32,
-    pub bi_planes: u16,
-    pub bi_bit_count: u16,
-    pub bi_compression: u32,
-    pub bi_size_image: u32,
-    pub bi_x_pels_per_meter: i32,
-    pub bi_y_pels_per_meter: i32,
-    pub bi_clr_used: u32,
-    pub bi_clr_important: u32,
-}
-
-#[repr(C)]
-pub struct BITMAPINFO {
-    pub bmi_header: BITMAPINFOHEADER,
-    pub bmi_colors: [u32; 1],
-}
-
-#[repr(C)]
-pub struct ICONINFO {
-    pub f_icon: BOOL,
-    pub x_hotspot: u32,
-    pub y_hotspot: u32,
-    pub hbm_mask: HBITMAP,
-    pub hbm_color: HBITMAP,
-}
-
 #[link(name = "kernel32")]
 extern "system" {
     pub fn CreateMutexW(
@@ -448,7 +417,15 @@ extern "system" {
         prc_rect: LPVOID,
     ) -> BOOL;
     pub fn SetForegroundWindow(h_wnd: HWND) -> BOOL;
-    pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
+    pub fn LoadImageW(
+        h_inst: HINSTANCE,
+        name: LPCWSTR,
+        image_type: u32,
+        cx: i32,
+        cy: i32,
+        fu_load: u32,
+    ) -> HANDLE;
+    pub fn GetSystemMetrics(n_index: i32) -> i32;
     pub fn DestroyIcon(h_icon: HICON) -> BOOL;
     pub fn SetProcessDpiAwarenessContext(value: HANDLE) -> BOOL;
     pub fn SystemParametersInfoW(
@@ -475,26 +452,6 @@ extern "system" {
         lp_directory: LPCWSTR,
         n_show_cmd: i32,
     ) -> HINSTANCE;
-}
-
-#[link(name = "gdi32")]
-extern "system" {
-    pub fn CreateDIBSection(
-        hdc: HDC,
-        pbmi: *const BITMAPINFO,
-        usage: u32,
-        ppv_bits: *mut *mut c_void,
-        h_section: HANDLE,
-        offset: u32,
-    ) -> HBITMAP;
-    pub fn CreateBitmap(
-        n_width: i32,
-        n_height: i32,
-        n_planes: u32,
-        n_bit_count: u32,
-        lp_bits: *const c_void,
-    ) -> HBITMAP;
-    pub fn DeleteObject(ho: HGDIOBJ) -> BOOL;
 }
 
 pub fn to_wide_null(s: &str) -> Vec<u16> {
@@ -578,68 +535,18 @@ impl Drop for SingleInstanceGuard {
 pub struct OwnedIcon(HICON);
 
 impl OwnedIcon {
-    pub fn create_argb_32x32(pixels: &[u32; 32 * 32]) -> Option<Self> {
-        let bmi = BITMAPINFO {
-            bmi_header: BITMAPINFOHEADER {
-                bi_size: size_of::<BITMAPINFOHEADER>() as u32,
-                bi_width: 32,
-                bi_height: -32,
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: BI_RGB,
-                bi_size_image: 0,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            },
-            bmi_colors: [0],
+    pub fn load_small(resource_id: u16) -> Option<Self> {
+        let h_icon = unsafe {
+            LoadImageW(
+                GetModuleHandleW(null()),
+                resource_id as usize as LPCWSTR,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                LR_DEFAULTCOLOR,
+            )
         };
-
-        let mut bits_ptr: *mut c_void = null_mut();
-        let hbm_color =
-            unsafe { CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0) };
-        if hbm_color.is_null() || bits_ptr.is_null() {
-            if !hbm_color.is_null() {
-                unsafe {
-                    DeleteObject(hbm_color);
-                }
-            }
-            return None;
-        }
-
-        unsafe {
-            core::ptr::copy_nonoverlapping(pixels.as_ptr(), bits_ptr as *mut u32, pixels.len());
-        }
-
-        let mask_bits = [0u8; 32 * 4];
-        let hbm_mask = unsafe { CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr() as *const c_void) };
-        if hbm_mask.is_null() {
-            unsafe {
-                DeleteObject(hbm_color);
-            }
-            return None;
-        }
-
-        let icon_info = ICONINFO {
-            f_icon: 1,
-            x_hotspot: 0,
-            y_hotspot: 0,
-            hbm_mask,
-            hbm_color,
-        };
-
-        let h_icon = unsafe { CreateIconIndirect(&icon_info) };
-        unsafe {
-            DeleteObject(hbm_color);
-            DeleteObject(hbm_mask);
-        }
-
-        if h_icon.is_null() {
-            None
-        } else {
-            Some(Self(h_icon))
-        }
+        (!h_icon.is_null()).then_some(Self(h_icon))
     }
 
     pub fn raw(&self) -> HICON {
@@ -1397,8 +1304,6 @@ mod tests {
         assert_eq!(size_of::<WNDCLASSEXW>(), 80);
         assert_eq!(size_of::<NOTIFYICONDATAW>(), 976);
         assert_eq!(size_of::<DEVMODEW>(), 220);
-        assert_eq!(size_of::<BITMAPINFOHEADER>(), 40);
-        assert_eq!(size_of::<ICONINFO>(), 32);
         assert_eq!(size_of::<RECT>(), 16);
         assert_eq!(size_of::<MONITORINFOEXW>(), 104);
         assert_eq!(size_of::<DXGI_OUTPUT_DESC>(), 96);
@@ -1419,10 +1324,10 @@ mod tests {
     }
 
     #[test]
-    fn creates_and_destroys_32x32_argb_icon() {
-        let pixels = [0xFF00_AAFFu32; 32 * 32];
-        let icon = OwnedIcon::create_argb_32x32(&pixels);
-        assert!(icon.is_some());
+    fn loads_embedded_tray_icons() {
+        assert!(OwnedIcon::load_small(1).is_some());
+        assert!(OwnedIcon::load_small(2).is_some());
+        assert!(OwnedIcon::load_small(3).is_none());
     }
 
     #[test]

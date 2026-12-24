@@ -18,6 +18,8 @@ use crate::win32::{
 };
 
 const TRAY_ICON_ID: u32 = 1;
+const ACTIVE_ICON_RESOURCE_ID: u16 = 1;
+const PAUSED_ICON_RESOURCE_ID: u16 = 2;
 const WM_TRAYICON: u32 = WM_APP + 1;
 const WM_REFRESH_TRAY: u32 = WM_APP + 2;
 
@@ -202,10 +204,8 @@ impl TrayController {
         matcher: Arc<ProcessTargetMatcher>,
         config_path: PathBuf,
     ) -> Option<Self> {
-        let active_pixels = render_wave_icon(true);
-        let paused_pixels = render_wave_icon(false);
-        let active_icon = win32::OwnedIcon::create_argb_32x32(&active_pixels)?;
-        let paused_icon = win32::OwnedIcon::create_argb_32x32(&paused_pixels)?;
+        let active_icon = win32::OwnedIcon::load_small(ACTIVE_ICON_RESOURCE_ID)?;
+        let paused_icon = win32::OwnedIcon::load_small(PAUSED_ICON_RESOURCE_ID)?;
 
         let h_instance = unsafe { GetModuleHandleW(null()) };
         let class_name = win32::to_wide_null(WINDOW_CLASS_NAME);
@@ -364,92 +364,4 @@ unsafe extern "system" fn tray_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, w_param, l_param)
-}
-
-fn render_wave_icon(active: bool) -> [u32; 32 * 32] {
-    let mut pixels = [0u32; 32 * 32];
-    let size = 32.0_f64;
-    let half = 15.5_f64;
-    let radius = 13.5_f64;
-    let corner = 4.5_f64;
-
-    for py in 0..32 {
-        for px in 0..32 {
-            let x = px as f64;
-            let y = py as f64;
-
-            let dx = (x - half).abs() - (radius - corner);
-            let dy = (y - half).abs() - (radius - corner);
-            let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - corner;
-
-            let bg_alpha = (1.0 - (outside + 0.5)).clamp(0.0, 1.0);
-            if bg_alpha <= 0.0 {
-                continue;
-            }
-
-            let t = x / (size - 1.0);
-            let (bg_r, bg_g, bg_b) = if active {
-                let r = lerp(12.0, 18.0, t);
-                let g = lerp(24.0, 44.0, t);
-                let b = lerp(48.0, 82.0, t);
-                (r, g, b)
-            } else {
-                let r = lerp(38.0, 52.0, t);
-                let g = lerp(40.0, 54.0, t);
-                let b = lerp(44.0, 58.0, t);
-                (r, g, b)
-            };
-
-            let border_mix = if outside > -1.3 { 1.0 } else { 0.0 };
-            let (mut r, mut g, mut b) = if border_mix > 0.0 {
-                if active {
-                    (46.0, 148.0, 224.0)
-                } else {
-                    (110.0, 114.0, 122.0)
-                }
-            } else {
-                (bg_r, bg_g, bg_b)
-            };
-
-            if x >= 5.5 && x <= 25.5 {
-                let phase = (x - 5.5) / 20.0 * core::f64::consts::TAU;
-                let wave_y_top = 12.0 - 4.0 * phase.sin();
-                let wave_y_bot = 20.0 - 4.0 * (phase + 0.7).sin();
-
-                let dist_top = (y - wave_y_top).abs();
-                let dist_bot = (y - wave_y_bot).abs();
-                let glow_top = (1.0 - (dist_top - 1.35)).clamp(0.0, 1.0);
-                let glow_bot = (1.0 - (dist_bot - 1.15)).clamp(0.0, 1.0);
-                let wave_alpha = glow_top.max(glow_bot * 0.85);
-
-                if wave_alpha > 0.0 {
-                    let (wr, wg, wb) = if active {
-                        let highlight = glow_top;
-                        (
-                            lerp(42.0, 128.0, highlight),
-                            lerp(185.0, 238.0, highlight),
-                            255.0,
-                        )
-                    } else {
-                        (165.0, 170.0, 178.0)
-                    };
-                    r = lerp(r, wr, wave_alpha);
-                    g = lerp(g, wg, wave_alpha);
-                    b = lerp(b, wb, wave_alpha);
-                }
-            }
-
-            let a_u8 = (bg_alpha * 255.0).round().clamp(0.0, 255.0) as u32;
-            let r_u8 = (r * bg_alpha).round().clamp(0.0, 255.0) as u32;
-            let g_u8 = (g * bg_alpha).round().clamp(0.0, 255.0) as u32;
-            let b_u8 = (b * bg_alpha).round().clamp(0.0, 255.0) as u32;
-            pixels[py * 32 + px] = (a_u8 << 24) | (r_u8 << 16) | (g_u8 << 8) | b_u8;
-        }
-    }
-
-    pixels
-}
-
-fn lerp(a: f64, b: f64, t: f64) -> f64 {
-    a + (b - a) * t.clamp(0.0, 1.0)
 }
