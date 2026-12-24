@@ -42,9 +42,14 @@ pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
 pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 pub const INFINITE: u32 = u32::MAX;
 pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+const WM_QUIT: u32 = 0x0012;
+const SEM_FAILCRITICALERRORS: u32 = 0x0001;
+const SEM_NOGPFAULTERRORBOX: u32 = 0x0002;
 pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
+const INSTANCE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const SPIN_TAIL_THRESHOLD: Duration = Duration::from_micros(1200);
 const MONITOR_CACHE_TTL_SECS: u64 = 10;
 const MAX_MONITOR_CACHE_ENTRIES: usize = 16;
@@ -304,6 +309,12 @@ pub struct DEVMODEW {
     pub dm_panning_height: u32,
 }
 
+#[repr(C)]
+struct LASTINPUTINFO {
+    size: u32,
+    tick: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     pub fn CreateMutexW(
@@ -337,6 +348,9 @@ extern "system" {
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn SetPriorityClass(h_process: HANDLE, dw_priority_class: u32) -> BOOL;
     pub fn GetCurrentThread() -> HANDLE;
+    fn GetCurrentThreadId() -> u32;
+    fn GetTickCount() -> u32;
+    fn SetErrorMode(mode: u32) -> u32;
     pub fn SetThreadPriority(h_thread: HANDLE, n_priority: i32) -> BOOL;
     pub fn OpenProcess(dw_desired_access: u32, b_inherit_handle: BOOL, dw_process_id: u32)
         -> HANDLE;
@@ -368,6 +382,8 @@ extern "system" {
     pub fn TranslateMessage(lp_msg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(lp_msg: *const MSG) -> LRESULT;
     pub fn PostMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> BOOL;
+    fn PostThreadMessageW(thread_id: u32, msg: u32, w_param: WPARAM, l_param: LPARAM) -> BOOL;
+    fn GetLastInputInfo(info: *mut LASTINPUTINFO) -> BOOL;
     pub fn PostQuitMessage(n_exit_code: i32);
     pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
     pub fn CreateWindowExW(
@@ -501,6 +517,56 @@ pub fn elevate_current_thread_priority() {
     }
 }
 
+pub fn lower_current_thread_priority() {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    }
+}
+
+pub fn current_thread_id() -> u32 {
+    unsafe { GetCurrentThreadId() }
+}
+
+pub fn post_quit_to_thread(thread_id: u32) {
+    unsafe {
+        PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+    }
+}
+
+pub struct SilentErrors {
+    previous_mode: u32,
+}
+
+impl SilentErrors {
+    pub fn new() -> Self {
+        let mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+        Self {
+            previous_mode: unsafe { SetErrorMode(mode) },
+        }
+    }
+}
+
+impl Drop for SilentErrors {
+    fn drop(&mut self) {
+        unsafe {
+            SetErrorMode(self.previous_mode);
+        }
+    }
+}
+
+pub fn time_since_last_input() -> Duration {
+    let mut info = LASTINPUTINFO {
+        size: size_of::<LASTINPUTINFO>() as u32,
+        tick: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut info) == 0 {
+            return Duration::ZERO;
+        }
+        Duration::from_millis(u64::from(GetTickCount().wrapping_sub(info.tick)))
+    }
+}
+
 pub fn extract_wheel_delta(mouse_data: u32) -> i32 {
     (mouse_data >> 16) as i16 as i32
 }
@@ -510,6 +576,17 @@ pub struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
+    pub fn acquire_within(name: &str, patience: Duration) -> Option<Self> {
+        let started = Instant::now();
+        loop {
+            let guard = Self::acquire(name);
+            if guard.is_some() || started.elapsed() >= patience {
+                return guard;
+            }
+            thread::sleep(INSTANCE_POLL_INTERVAL);
+        }
+    }
+
     pub fn acquire(name: &str) -> Option<Self> {
         let wide = to_wide_null(name);
         let handle = unsafe { CreateMutexW(null_mut(), 0, wide.as_ptr()) };

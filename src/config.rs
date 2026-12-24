@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use crate::json::{self, JsonValue};
+use crate::process_filter::same_target;
 
 pub const MIN_TARGET_HZ: u32 = 30;
 pub const MAX_TARGET_HZ: u32 = 500;
@@ -63,6 +64,68 @@ impl AppFilterMode {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AppProfile {
+    pub app: String,
+    friction: f64,
+    step_multiplier: f64,
+    horizontal_step_multiplier: f64,
+    accel_max_multiplier: f64,
+    attack_ms: f64,
+    shift_horizontal_enabled: bool,
+    invert_vertical: bool,
+    invert_horizontal: bool,
+}
+
+impl AppProfile {
+    pub fn capture(app: &str, settings: &ScrollConfig) -> Self {
+        Self {
+            app: app.trim().to_string(),
+            friction: settings.friction,
+            step_multiplier: settings.step_multiplier,
+            horizontal_step_multiplier: settings.horizontal_step_multiplier,
+            accel_max_multiplier: settings.accel_max_multiplier,
+            attack_ms: settings.attack_ms,
+            shift_horizontal_enabled: settings.shift_horizontal_enabled,
+            invert_vertical: settings.invert_vertical,
+            invert_horizontal: settings.invert_horizontal,
+        }
+    }
+
+    pub fn resolve(&self, shared: &ScrollConfig) -> ScrollConfig {
+        ScrollConfig {
+            friction: self.friction,
+            step_multiplier: self.step_multiplier,
+            horizontal_step_multiplier: self.horizontal_step_multiplier,
+            accel_max_multiplier: self.accel_max_multiplier,
+            attack_ms: self.attack_ms,
+            shift_horizontal_enabled: self.shift_horizontal_enabled,
+            invert_vertical: self.invert_vertical,
+            invert_horizontal: self.invert_horizontal,
+            app_profiles: Vec::new(),
+            ..shared.clone()
+        }
+    }
+
+    fn to_json(&self) -> JsonValue {
+        let field = |name: &str, value| (name.to_string(), value);
+        JsonValue::Object(vec![
+            field("app", JsonValue::String(self.app.clone())),
+            field("friction", JsonValue::Float(self.friction)),
+            field("step_multiplier", JsonValue::Float(self.step_multiplier)),
+            field(
+                "horizontal_step_multiplier",
+                JsonValue::Float(self.horizontal_step_multiplier),
+            ),
+            field("accel_max_multiplier", JsonValue::Float(self.accel_max_multiplier)),
+            field("attack_ms", JsonValue::Float(self.attack_ms)),
+            field("shift_horizontal_enabled", JsonValue::Bool(self.shift_horizontal_enabled)),
+            field("invert_vertical", JsonValue::Bool(self.invert_vertical)),
+            field("invert_horizontal", JsonValue::Bool(self.invert_horizontal)),
+        ])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScrollConfig {
     pub enabled: bool,
     pub target_hz: u32,
@@ -89,6 +152,8 @@ pub struct ScrollConfig {
     pub app_filter: AppFilterMode,
     pub target_exe_paths: Vec<String>,
     pub excluded_exe_paths: Vec<String>,
+    pub app_profiles: Vec<AppProfile>,
+    pub auto_update: bool,
 }
 
 impl Default for ScrollConfig {
@@ -119,6 +184,8 @@ impl Default for ScrollConfig {
             app_filter: AppFilterMode::OnlyListed,
             target_exe_paths: DEFAULT_TARGET_EXES.map(String::from).to_vec(),
             excluded_exe_paths: Vec::new(),
+            app_profiles: Vec::new(),
+            auto_update: true,
         }
     }
 }
@@ -202,8 +269,94 @@ impl ScrollConfig {
         for apps in [&mut self.target_exe_paths, &mut self.excluded_exe_paths] {
             apps.retain(|path| !path.trim().is_empty());
         }
+        let mut profiles = std::mem::take(&mut self.app_profiles);
+        profiles.retain(|profile| !profile.app.trim().is_empty());
+        self.app_profiles = profiles
+            .into_iter()
+            .map(|profile| AppProfile::capture(&profile.app, &profile.resolve(&self).validated()))
+            .collect();
 
         self
+    }
+
+    fn read_app_fields(&mut self, node: &JsonValue) {
+        let cfg = self;
+        if let Some(v) = node.get("friction").and_then(JsonValue::as_f64) {
+            cfg.friction = v;
+        }
+        if let Some(v) = node.get("step_multiplier").and_then(JsonValue::as_f64) {
+            cfg.step_multiplier = v;
+        }
+        if let Some(v) = node
+            .get("horizontal_step_multiplier")
+            .and_then(JsonValue::as_f64)
+        {
+            cfg.horizontal_step_multiplier = v;
+        }
+        if let Some(v) = node
+            .get("accel_max_multiplier")
+            .and_then(JsonValue::as_f64)
+        {
+            cfg.accel_max_multiplier = v;
+        }
+        if let Some(v) = node.get("attack_ms").and_then(JsonValue::as_f64) {
+            cfg.attack_ms = v;
+        }
+        if let Some(v) = node
+            .get("shift_horizontal_enabled")
+            .and_then(JsonValue::as_bool)
+        {
+            cfg.shift_horizontal_enabled = v;
+        }
+        if let Some(v) = node.get("invert_vertical").and_then(JsonValue::as_bool) {
+            cfg.invert_vertical = v;
+        }
+        if let Some(v) = node.get("invert_horizontal").and_then(JsonValue::as_bool) {
+            cfg.invert_horizontal = v;
+        }
+    }
+
+    pub fn settings_for(&self, app: Option<&str>) -> Self {
+        app.and_then(|app| self.app_profiles.iter().find(|profile| same_target(&profile.app, app)))
+            .map_or_else(|| self.clone(), |profile| profile.resolve(self))
+    }
+
+    pub fn update_settings_for(&mut self, app: Option<&str>, change: impl FnOnce(&mut Self)) {
+        let Some(app) = app else {
+            change(self);
+            return;
+        };
+        let current = self.settings_for(Some(app));
+        let mut next = current.clone();
+        change(&mut next);
+        if next != current {
+            self.set_profile(AppProfile::capture(app, &next));
+        }
+    }
+
+    pub fn set_profile(&mut self, profile: AppProfile) {
+        self.remove_profile(&profile.app);
+        self.app_profiles.push(profile);
+    }
+
+    pub fn remove_profile(&mut self, app: &str) {
+        self.app_profiles
+            .retain(|profile| !same_target(&profile.app, app));
+    }
+
+    pub fn has_profile(&self, app: &str) -> bool {
+        self.app_profiles
+            .iter()
+            .any(|profile| same_target(&profile.app, app))
+    }
+
+    pub fn configurable_apps(&self) -> Vec<String> {
+        match self.app_filter {
+            AppFilterMode::OnlyListed => self.target_exe_paths.clone(),
+            AppFilterMode::AllExceptListed => {
+                self.app_profiles.iter().map(|profile| profile.app.clone()).collect()
+            }
+        }
     }
 
     pub fn listed_apps(&self) -> &[String] {
@@ -228,32 +381,15 @@ impl ScrollConfig {
 
         let mut cfg = Self::default();
 
+        cfg.read_app_fields(&root);
         if let Some(v) = root.get("enabled").and_then(JsonValue::as_bool) {
             cfg.enabled = v;
         }
         if let Some(v) = root.get("target_hz").and_then(JsonValue::as_u64) {
             cfg.target_hz = u32::try_from(v).unwrap_or(MAX_TARGET_HZ);
         }
-        if let Some(v) = root.get("friction").and_then(JsonValue::as_f64) {
-            cfg.friction = v;
-        }
-        if let Some(v) = root.get("step_multiplier").and_then(JsonValue::as_f64) {
-            cfg.step_multiplier = v;
-        }
-        if let Some(v) = root
-            .get("horizontal_step_multiplier")
-            .and_then(JsonValue::as_f64)
-        {
-            cfg.horizontal_step_multiplier = v;
-        }
         if let Some(v) = root.get("accel_window_ms").and_then(JsonValue::as_f64) {
             cfg.accel_window_ms = v;
-        }
-        if let Some(v) = root
-            .get("accel_max_multiplier")
-            .and_then(JsonValue::as_f64)
-        {
-            cfg.accel_max_multiplier = v;
         }
         if let Some(v) = root.get("accel_exponent").and_then(JsonValue::as_f64) {
             cfg.accel_exponent = v;
@@ -267,26 +403,11 @@ impl ScrollConfig {
         if let Some(v) = root.get("stop_velocity").and_then(JsonValue::as_f64) {
             cfg.stop_velocity = v;
         }
-        if let Some(v) = root.get("attack_ms").and_then(JsonValue::as_f64) {
-            cfg.attack_ms = v;
-        }
         if let Some(v) = root
             .get("attack_instant_ratio")
             .and_then(JsonValue::as_f64)
         {
             cfg.attack_instant_ratio = v;
-        }
-        if let Some(v) = root
-            .get("shift_horizontal_enabled")
-            .and_then(JsonValue::as_bool)
-        {
-            cfg.shift_horizontal_enabled = v;
-        }
-        if let Some(v) = root.get("invert_vertical").and_then(JsonValue::as_bool) {
-            cfg.invert_vertical = v;
-        }
-        if let Some(v) = root.get("invert_horizontal").and_then(JsonValue::as_bool) {
-            cfg.invert_horizontal = v;
         }
         if let Some(v) = root
             .get("invert_shift_horizontal")
@@ -327,6 +448,21 @@ impl ScrollConfig {
         }
         if let Some(paths) = read_strings(&root, "excluded_exe_paths") {
             cfg.excluded_exe_paths = paths;
+        }
+
+        if let Some(v) = root.get("auto_update").and_then(JsonValue::as_bool) {
+            cfg.auto_update = v;
+        }
+        if let Some(items) = root.get("app_profiles").and_then(JsonValue::as_array) {
+            cfg.app_profiles = items
+                .iter()
+                .filter_map(|item| {
+                    let app = item.get("app")?.as_str()?;
+                    let mut settings = cfg.clone();
+                    settings.read_app_fields(item);
+                    Some(AppProfile::capture(app, &settings))
+                })
+                .collect();
         }
 
         Ok(cfg.validated())
@@ -424,6 +560,14 @@ impl ScrollConfig {
             (
                 "excluded_exe_paths".to_string(),
                 strings_to_json(&self.excluded_exe_paths),
+            ),
+            (
+                "app_profiles".to_string(),
+                JsonValue::Array(self.app_profiles.iter().map(AppProfile::to_json).collect()),
+            ),
+            (
+                "auto_update".to_string(),
+                JsonValue::Bool(self.auto_update),
             ),
         ]);
 
@@ -720,6 +864,40 @@ mod tests {
         assert_eq!(loaded.listed_apps(), ["game.exe"]);
         loaded.app_filter = AppFilterMode::OnlyListed;
         assert_eq!(loaded.listed_apps(), targets);
+    }
+
+    #[test]
+    fn app_settings_follow_shared_until_changed() {
+        let mut cfg = ScrollConfig::default();
+        cfg.update_settings_for(Some("Discord.exe"), |_| {});
+        assert!(!cfg.has_profile("Discord.exe"));
+        cfg.update_settings_for(Some("Discord.exe"), |settings| settings.friction = 3.0);
+        cfg.update_settings_for(None, |settings| settings.friction = 9.0);
+        cfg.max_velocity = 9000.0;
+
+        let discord = cfg.settings_for(Some("discord.EXE"));
+        assert_eq!((discord.friction, discord.max_velocity), (3.0, 9000.0));
+        assert_eq!(cfg.settings_for(Some("Slack.exe")).friction, 9.0);
+        cfg.remove_profile("DISCORD.exe");
+        assert_eq!(cfg.settings_for(Some("Discord.exe")).friction, 9.0);
+    }
+
+    #[test]
+    fn app_profiles_survive_saving_and_are_clamped() {
+        let mut cfg = ScrollConfig::default();
+        cfg.auto_update = false;
+        cfg.update_settings_for(Some("a.exe"), |settings| settings.invert_vertical = true);
+        let loaded = ScrollConfig::from_json_str(&cfg.to_json_string()).expect("round trip");
+        assert_eq!(loaded, cfg);
+
+        let partial = ScrollConfig::from_json_str(
+            r#"{"friction": 5.0, "app_profiles": [
+                {"app": "b.exe", "attack_ms": 9999.0}, {"app": " "}, {"friction": 1.0}, 7]}"#,
+        )
+        .expect("should parse");
+        assert_eq!(partial.app_profiles.len(), 1);
+        let settings = partial.settings_for(Some("b.exe"));
+        assert_eq!((settings.friction, settings.attack_ms), (5.0, MAX_ATTACK_MS));
     }
 
     #[test]

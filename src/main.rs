@@ -3,6 +3,7 @@
 mod config;
 mod engine_loop;
 mod feel;
+mod http;
 mod json;
 mod physics;
 mod process_filter;
@@ -12,6 +13,7 @@ mod settings_window;
 mod startup;
 mod traits;
 mod tray;
+mod updater;
 mod win32;
 mod win32_ui;
 
@@ -19,7 +21,7 @@ use core::mem::zeroed;
 use core::ptr::null_mut;
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use config::ConfigWatcher;
 use engine_loop::ScrollRuntime;
@@ -28,6 +30,7 @@ use settings::SettingsStore;
 use settings_window::SettingsWindow;
 use startup::StartupEntry;
 use tray::TrayController;
+use updater::Updates;
 use win32::{
     CachedMonitorRefreshProvider, CallNextHookEx, DispatchMessageW, DxgiVBlankPacer, GetMessageW,
     MouseHook, SingleInstanceGuard, TranslateMessage, Win32ModifierProvider, Win32ScrollEmitter,
@@ -36,6 +39,7 @@ use win32::{
 };
 
 const MUTEX_NAME: &str = r"Local\SmoothScrollSingleInstanceMutex";
+const UPDATE_HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
 
 static HOOK_RUNTIME: OnceLock<Arc<ScrollRuntime>> = OnceLock::new();
 
@@ -83,12 +87,26 @@ unsafe extern "system" fn low_level_mouse_proc(
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [arg, version] = args.as_slice() {
+        if arg == updater::SELF_CHECK_ARG {
+            std::process::exit(i32::from(!updater::is_healthy(version)));
+        }
+    }
+    let is_after_update = args.iter().any(|arg| arg == updater::UPDATED_ARG);
     win32::enable_per_monitor_dpi_awareness();
 
-    let _instance_guard = match SingleInstanceGuard::acquire(MUTEX_NAME) {
+    let patience = if is_after_update {
+        UPDATE_HANDOVER_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    let _instance_guard = match SingleInstanceGuard::acquire_within(MUTEX_NAME, patience) {
         Some(guard) => guard,
         None => {
-            tray::show_settings_of_running_instance();
+            if !is_after_update {
+                tray::show_settings_of_running_instance();
+            }
             return;
         }
     };
@@ -107,10 +125,7 @@ fn main() {
     let initial_hmonitor = initial_monitor.map(|(hmon, _)| hmon).unwrap_or(0);
 
     let emitter = Arc::new(Win32ScrollEmitter);
-    let matcher = Arc::new(ProcessTargetMatcher::new(
-        initial_config.app_filter,
-        initial_config.listed_apps(),
-    ));
+    let matcher = Arc::new(ProcessTargetMatcher::new(&initial_config));
     let modifiers = Arc::new(Win32ModifierProvider);
     let refresh_provider = Arc::new(CachedMonitorRefreshProvider::new());
     let wheel_lines_provider = Arc::new(Win32WheelLinesProvider::new());
@@ -141,7 +156,11 @@ fn main() {
         matcher,
         config_path.clone(),
     ));
-    let settings_window = Arc::new(SettingsWindow::new(Arc::clone(&store)));
+    let updates = Arc::new(Updates::new());
+    let settings_window = Arc::new(SettingsWindow::new(
+        Arc::clone(&store),
+        Arc::clone(&updates),
+    ));
     let tray = TrayController::create(
         Arc::clone(&runtime),
         Arc::clone(&store),
@@ -152,6 +171,13 @@ fn main() {
     }
     if let Some(startup) = StartupEntry::for_current_exe() {
         startup.repair_path();
+    }
+    if !cfg!(debug_assertions) {
+        let window = Arc::clone(&settings_window);
+        let scrolling = Arc::clone(&runtime);
+        updates.start(&store, move || {
+            window.is_open() || scrolling.has_active_momentum()
+        });
     }
     if is_first_run {
         settings_window.show();

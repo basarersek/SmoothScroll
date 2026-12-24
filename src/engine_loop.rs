@@ -7,8 +7,8 @@ use crate::config::{
 };
 use crate::physics::ScrollEngine;
 use crate::traits::{
-    DisplayRefreshProvider, FramePacer, ModifierStateProvider, ScrollEmitter, TargetWindowMatcher,
-    WheelLinesProvider,
+    DisplayRefreshProvider, FramePacer, ModifierStateProvider, ScrollEmitter, TargetApp,
+    TargetWindowMatcher, WheelLinesProvider,
 };
 
 const MIN_FRAME_DT_SECS: f64 = 0.0001;
@@ -20,7 +20,35 @@ const VBLANK_DT_MAX_RATIO: f64 = 1.45;
 struct RuntimeState {
     engine: ScrollEngine,
     config: ScrollConfig,
+    app_configs: Vec<ScrollConfig>,
+    active_app: TargetApp,
     detected_hz: u32,
+}
+
+impl RuntimeState {
+    fn engine_and_config(&mut self) -> (&mut ScrollEngine, &ScrollConfig) {
+        let config = self
+            .active_app
+            .profile
+            .and_then(|index| self.app_configs.get(index))
+            .unwrap_or(&self.config);
+        (&mut self.engine, config)
+    }
+
+    fn switch_app(&mut self, app: TargetApp) {
+        if self.active_app != app {
+            self.active_app = app;
+            self.engine.cancel_all();
+        }
+    }
+}
+
+fn resolve_app_configs(config: &ScrollConfig) -> Vec<ScrollConfig> {
+    config
+        .app_profiles
+        .iter()
+        .map(|profile| profile.resolve(config))
+        .collect()
 }
 
 pub struct ScrollRuntime {
@@ -64,6 +92,8 @@ impl ScrollRuntime {
             active_hmonitor: AtomicUsize::new(0),
             state: Mutex::new(RuntimeState {
                 engine: ScrollEngine::default(),
+                app_configs: resolve_app_configs(&config),
+                active_app: TargetApp::default(),
                 config,
                 detected_hz,
             }),
@@ -123,6 +153,7 @@ impl ScrollRuntime {
                 guard.engine.cancel_all();
                 self.has_momentum.store(false, Ordering::Release);
             }
+            guard.app_configs = resolve_app_configs(&new_config);
             guard.config = new_config;
         }
         self.matcher.invalidate_cache();
@@ -163,14 +194,22 @@ impl ScrollRuntime {
         if self.cancel_if_modifier_down() {
             return false;
         }
-        self.matcher.is_target_at_point(x, y)
+        let Some(app) = self.matcher.target_at_point(x, y) else {
+            return false;
+        };
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.switch_app(app);
+        true
     }
 
     pub fn should_cancel_on_click_at(&self, x: i32, y: i32) -> bool {
         self.has_momentum.load(Ordering::Acquire)
             && self.is_enabled()
             && self.cancel_on_click.load(Ordering::Acquire)
-            && self.matcher.is_target_at_point(x, y)
+            && self.matcher.target_at_point(x, y).is_some()
     }
 
     pub fn on_vertical_wheel(&self, raw_delta: i32, now: Instant) {
@@ -181,7 +220,7 @@ impl ScrollRuntime {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let RuntimeState { engine, config, .. } = &mut *guard;
+            let (engine, config) = guard.engine_and_config();
             engine.ingest_vertical_with_wheel_lines(
                 raw_delta,
                 shift_held,
@@ -202,7 +241,7 @@ impl ScrollRuntime {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let RuntimeState { engine, config, .. } = &mut *guard;
+            let (engine, config) = guard.engine_and_config();
             engine.ingest_horizontal_with_wheel_lines(raw_delta, now, config, wheel_lines);
             self.has_momentum
                 .store(engine.has_active_momentum(), Ordering::Release);
@@ -219,7 +258,6 @@ impl ScrollRuntime {
         self.has_momentum.store(false, Ordering::Release);
     }
 
-    #[cfg(test)]
     pub fn has_active_momentum(&self) -> bool {
         self.has_momentum.load(Ordering::Acquire)
     }
@@ -227,7 +265,7 @@ impl ScrollRuntime {
     pub fn step_once(&self, dt: f64) -> (i32, i32) {
         let enabled = self.is_enabled();
         let cancel_modifier = self.modifiers.is_cancel_modifier_down();
-        let over_target = self.matcher.is_target_at_cursor();
+        let target = self.matcher.target_at_cursor();
         let shift_down = self.modifiers.is_shift_down();
         let wheel_lines = self.wheel_lines_provider.wheel_lines();
 
@@ -236,12 +274,12 @@ impl ScrollRuntime {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let RuntimeState { engine, config, .. } = &mut *guard;
-            if !enabled || cancel_modifier || !over_target {
-                engine.cancel_all();
+            if !enabled || cancel_modifier || target != Some(guard.active_app) {
+                guard.engine.cancel_all();
                 self.has_momentum.store(false, Ordering::Release);
                 return (0, 0);
             }
+            let (engine, config) = guard.engine_and_config();
             let (mut v, h) = engine.step_with_wheel_lines(dt, config, wheel_lines);
             if shift_down && (v != 0 || engine.has_vertical_momentum()) {
                 engine.cancel_vertical();
@@ -416,6 +454,7 @@ mod tests {
 
     struct MockMatcher {
         matched: AtomicBool,
+        profile: Mutex<Option<usize>>,
         calls: AtomicUsize,
     }
 
@@ -423,6 +462,7 @@ mod tests {
         fn new(initial: bool) -> Arc<Self> {
             Arc::new(Self {
                 matched: AtomicBool::new(initial),
+                profile: Mutex::new(None),
                 calls: AtomicUsize::new(0),
             })
         }
@@ -437,14 +477,16 @@ mod tests {
     }
 
     impl TargetWindowMatcher for MockMatcher {
-        fn is_target_at_point(&self, _x: i32, _y: i32) -> bool {
-            self.calls.fetch_add(1, Ordering::AcqRel);
-            self.matched.load(Ordering::Acquire)
+        fn target_at_point(&self, _x: i32, _y: i32) -> Option<TargetApp> {
+            self.target_at_cursor()
         }
 
-        fn is_target_at_cursor(&self) -> bool {
+        fn target_at_cursor(&self) -> Option<TargetApp> {
             self.calls.fetch_add(1, Ordering::AcqRel);
-            self.matched.load(Ordering::Acquire)
+            let profile = *self.profile.lock().unwrap();
+            self.matched
+                .load(Ordering::Acquire)
+                .then_some(TargetApp { profile })
         }
 
         fn invalidate_cache(&self) {}
@@ -991,5 +1033,43 @@ mod tests {
             "expected skipped vblank catch up delta, got {:?}",
             emitted
         );
+    }
+
+    #[test]
+    fn each_app_scrolls_with_its_own_settings() {
+        let mut config = ScrollConfig {
+            attack_ms: 0.0,
+            ..ScrollConfig::default()
+        };
+        config.update_settings_for(Some("reversed.exe"), |settings| {
+            settings.invert_vertical = true;
+            settings.step_multiplier *= 2.0;
+        });
+        let matcher = MockMatcher::new(true);
+        let runtime = ScrollRuntime::new(
+            config,
+            60,
+            MockEmitter::new(),
+            matcher.clone(),
+            MockModifiers::new(),
+            MockRefreshProvider::new(),
+            MockWheelLines::new(3),
+        );
+        let scroll = |profile: Option<usize>| {
+            *matcher.profile.lock().unwrap() = profile;
+            assert!(runtime.should_intercept_at(0, 0));
+            runtime.on_vertical_wheel(120, Instant::now());
+            runtime.step_once(0.01).0
+        };
+
+        let shared = scroll(None);
+        let own = scroll(Some(0));
+        assert!(shared > 0);
+        assert!((own + shared * 2).abs() <= 1, "shared {shared} own {own}");
+
+        *matcher.profile.lock().unwrap() = None;
+        assert_eq!(runtime.step_once(0.01), (0, 0));
+        assert!(!runtime.has_active_momentum());
+        assert_eq!(scroll(Some(99)), shared);
     }
 }

@@ -61,6 +61,12 @@ pub const TBM_SETPAGESIZE: u32 = 0x0415;
 
 pub const BN_CLICKED: u32 = 0;
 pub const LBN_SELCHANGE: u32 = 1;
+pub const CBN_SELCHANGE: u32 = 1;
+pub const CBS_DROPDOWNLIST: u32 = 0x0003;
+pub const CB_ADDSTRING: u32 = 0x0143;
+pub const CB_GETCURSEL: u32 = 0x0147;
+pub const CB_RESETCONTENT: u32 = 0x014B;
+pub const CB_SETCURSEL: u32 = 0x014E;
 pub const NM_CUSTOMDRAW: u32 = -12_i32 as u32;
 pub const CDDS_PREPAINT: u32 = 0x0001;
 pub const CDDS_POSTPAINT: u32 = 0x0002;
@@ -362,8 +368,13 @@ pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     }
 }
 
-pub fn set_control_theme(hwnd: HWND, dark: bool) {
-    let name = to_wide_null(if dark { "DarkMode_Explorer" } else { "Explorer" });
+pub fn set_control_theme(hwnd: HWND, dark: bool, is_dropdown: bool) {
+    let name = to_wide_null(match (dark, is_dropdown) {
+        (true, true) => "DarkMode_CFD",
+        (true, false) => "DarkMode_Explorer",
+        (false, true) => "CFD",
+        (false, false) => "Explorer",
+    });
     unsafe {
         SetWindowTheme(hwnd, name.as_ptr(), core::ptr::null());
     }

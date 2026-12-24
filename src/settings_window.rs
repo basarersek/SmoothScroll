@@ -5,17 +5,19 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crate::config::{AppFilterMode, ScrollConfig};
+use crate::config::{AppFilterMode, AppProfile, ScrollConfig};
 use crate::feel::{self, FeelControl};
 use crate::process_filter;
 use crate::settings::SettingsStore;
 use crate::startup::StartupEntry;
+use crate::updater::{Updates, CURRENT_VERSION};
 use crate::win32::{
     self, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetMessageW, GetModuleHandleW, GetWindowLongPtrW,
     PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowLongPtrW,
     TrackPopupMenu, TranslateMessage, GWLP_USERDATA, HMENU, HWND, LPARAM, LRESULT, MF_GRAYED,
-    MF_STRING, MSG, RECT, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WNDCLASSEXW, WPARAM,
+    MF_SEPARATOR, MF_STRING, MSG, RECT, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+    WNDCLASSEXW, WPARAM,
 };
 use crate::win32_ui::{self as ui, Brush, Font};
 
@@ -36,12 +38,16 @@ const ID_INVERT_HORIZONTAL: usize = 103;
 const ID_SHIFT_HORIZONTAL: usize = 104;
 const ID_ONLY_LISTED: usize = 105;
 const ID_ALL_EXCEPT_LISTED: usize = 106;
+const ID_AUTO_UPDATE: usize = 107;
 const ID_APP_LIST: usize = 110;
 const ID_ADD_RUNNING: usize = 111;
 const ID_BROWSE: usize = 112;
 const ID_REMOVE: usize = 113;
-const ID_RESET_FEEL: usize = 114;
+const ID_RESET: usize = 114;
 const ID_STATUS: usize = 115;
+const ID_APP_PICKER: usize = 116;
+const ID_ADD_PROFILE: usize = 117;
+const ID_CHECK_UPDATE: usize = 118;
 const ID_SLIDER_BASE: usize = 200;
 const ID_VALUE_BASE: usize = 300;
 const ID_LABEL: usize = 400;
@@ -51,9 +57,10 @@ const FONT_HEIGHT: i32 = 12;
 const WEIGHT_NORMAL: i32 = 400;
 const WEIGHT_SEMIBOLD: i32 = 600;
 
-const CLIENT_WIDTH: i32 = 440;
 const MARGIN: i32 = 20;
-const CONTENT_WIDTH: i32 = CLIENT_WIDTH - 2 * MARGIN;
+const COLUMN_WIDTH: i32 = 340;
+const COLUMN_GAP: i32 = 36;
+const CLIENT_WIDTH: i32 = 2 * (MARGIN + COLUMN_WIDTH) + COLUMN_GAP;
 const SECTION_GAP: i32 = 14;
 const HEADER_HEIGHT: i32 = 24;
 const CHECK_HEIGHT: i32 = 24;
@@ -63,11 +70,14 @@ const SLIDER_VALUE_WIDTH: i32 = 56;
 const SLIDER_TEXT_INSET: i32 = 6;
 const SLIDER_TRACK_INSET: i32 = 3;
 const SLIDER_PAGE_STEP: isize = 10;
-const LIST_HEIGHT: i32 = 92;
+const LIST_HEIGHT: i32 = 128;
+const DROPDOWN_HEIGHT: i32 = 240;
+const VERSION_WIDTH: i32 = 96;
 const BUTTON_HEIGHT: i32 = 28;
 const BUTTON_GAP: i32 = 8;
 const BUTTON_WIDTH: i32 = 90;
 const WIDE_BUTTON_WIDTH: i32 = 130;
+const RESET_BUTTON_WIDTH: i32 = 150;
 const CHECK_GLYPH_WIDTH: i32 = 17;
 
 const DARK_BACKGROUND: u32 = rgb(32, 32, 32);
@@ -79,39 +89,55 @@ const fn rgb(red: u32, green: u32, blue: u32) -> u32 {
     red | (green << 8) | (blue << 16)
 }
 
+const SHARED_SETTINGS_TEXT: &str = "All apps";
+const RESET_SHARED_TEXT: &str = "Reset sliders";
+const RESET_APP_TEXT: &str = "Use shared settings";
+
 type Toggle = fn(&mut ScrollConfig) -> &mut bool;
 
 struct Checkbox {
     id: usize,
     text: &'static str,
     toggle: Option<Toggle>,
+    is_per_app: bool,
 }
 
-const CHECKBOXES: [Checkbox; 5] = [
+const CHECKBOXES: [Checkbox; 6] = [
     Checkbox {
         id: ID_ENABLED,
         text: "Smooth scrolling",
         toggle: Some(|config| &mut config.enabled),
+        is_per_app: false,
     },
     Checkbox {
         id: ID_STARTUP,
         text: "Start with Windows",
         toggle: None,
+        is_per_app: false,
+    },
+    Checkbox {
+        id: ID_AUTO_UPDATE,
+        text: "Update automatically",
+        toggle: Some(|config| &mut config.auto_update),
+        is_per_app: false,
     },
     Checkbox {
         id: ID_INVERT_VERTICAL,
         text: "Reverse vertical scrolling",
         toggle: Some(|config| &mut config.invert_vertical),
+        is_per_app: true,
     },
     Checkbox {
         id: ID_INVERT_HORIZONTAL,
         text: "Reverse horizontal scrolling",
         toggle: Some(|config| &mut config.invert_horizontal),
+        is_per_app: true,
     },
     Checkbox {
         id: ID_SHIFT_HORIZONTAL,
         text: "Shift plus wheel scrolls sideways",
         toggle: Some(|config| &mut config.shift_horizontal_enabled),
+        is_per_app: true,
     },
 ];
 
@@ -136,20 +162,28 @@ const FILTER_CHOICES: [FilterChoice; 2] = [
 
 pub struct SettingsWindow {
     store: Arc<SettingsStore>,
+    updates: Arc<Updates>,
     is_open: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
 }
 
 impl SettingsWindow {
-    pub fn new(store: Arc<SettingsStore>) -> Self {
+    pub fn new(store: Arc<SettingsStore>, updates: Arc<Updates>) -> Self {
         let hwnd = Arc::new(AtomicIsize::new(0));
         let observed = Arc::clone(&hwnd);
         store.observe(move || post(&observed, WM_REFRESH_CONTROLS));
+        let observed = Arc::clone(&hwnd);
+        updates.observe(move || post(&observed, WM_REFRESH_CONTROLS));
         Self {
             store,
+            updates,
             is_open: Arc::new(AtomicBool::new(false)),
             hwnd,
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.is_open.load(Ordering::Acquire)
     }
 
     pub fn show(&self) {
@@ -158,10 +192,11 @@ impl SettingsWindow {
             return;
         }
         let store = Arc::clone(&self.store);
+        let updates = Arc::clone(&self.updates);
         let is_open = Arc::clone(&self.is_open);
         let hwnd = Arc::clone(&self.hwnd);
         thread::spawn(move || {
-            run_window(store, &hwnd);
+            run_window(store, updates, &hwnd);
             hwnd.store(0, Ordering::Release);
             is_open.store(false, Ordering::Release);
         });
@@ -240,6 +275,8 @@ struct PlacedControl {
 struct WindowState {
     hwnd: HWND,
     store: Arc<SettingsStore>,
+    updates: Arc<Updates>,
+    problem: Cell<&'static str>,
     startup: Option<StartupEntry>,
     controls: Vec<PlacedControl>,
     client_height: i32,
@@ -247,11 +284,13 @@ struct WindowState {
     fonts: RefCell<Fonts>,
     dpi: Cell<i32>,
     shown_apps: RefCell<Vec<String>>,
+    shown_picker: RefCell<Vec<String>>,
+    edited_app: RefCell<Option<String>>,
     last_focus: Cell<HWND>,
     _icon: Option<win32::OwnedIcon>,
 }
 
-fn run_window(store: Arc<SettingsStore>, shared_hwnd: &AtomicIsize) {
+fn run_window(store: Arc<SettingsStore>, updates: Arc<Updates>, shared_hwnd: &AtomicIsize) {
     ui::init_common_controls();
     let Some(hwnd) = create_frame() else {
         return;
@@ -267,6 +306,8 @@ fn run_window(store: Arc<SettingsStore>, shared_hwnd: &AtomicIsize) {
     let state = Box::new(WindowState {
         hwnd,
         store,
+        updates,
+        problem: Cell::new(""),
         startup: StartupEntry::for_current_exe(),
         controls,
         client_height,
@@ -274,6 +315,8 @@ fn run_window(store: Arc<SettingsStore>, shared_hwnd: &AtomicIsize) {
         fonts: RefCell::new(Fonts::for_dpi(dpi)),
         dpi: Cell::new(dpi),
         shown_apps: RefCell::new(Vec::new()),
+        shown_picker: RefCell::new(Vec::new()),
+        edited_app: RefCell::new(None),
         last_focus: Cell::new(control(hwnd, ID_ENABLED)),
         _icon: icon,
     });
@@ -344,6 +387,7 @@ fn create_frame() -> Option<HWND> {
 
 struct ControlBuilder {
     parent: HWND,
+    x: i32,
     y: i32,
     controls: Vec<PlacedControl>,
 }
@@ -352,24 +396,16 @@ impl ControlBuilder {
     fn new(parent: HWND) -> Self {
         Self {
             parent,
+            x: MARGIN,
             y: MARGIN - BUTTON_GAP,
             controls: Vec::new(),
         }
     }
 
     fn build(mut self) -> (Vec<PlacedControl>, i32) {
+        let top = self.y;
         self.header("General");
-        self.checkboxes(&[ID_ENABLED, ID_STARTUP]);
-
-        self.y += SECTION_GAP;
-        self.header("Feel");
-        for (index, slider) in FeelControl::ALL.into_iter().enumerate() {
-            self.slider(index, slider);
-        }
-
-        self.y += SECTION_GAP;
-        self.header("Direction");
-        self.checkboxes(&[ID_INVERT_VERTICAL, ID_INVERT_HORIZONTAL, ID_SHIFT_HORIZONTAL]);
+        self.checkboxes(&[ID_ENABLED, ID_STARTUP, ID_AUTO_UPDATE]);
 
         self.y += SECTION_GAP;
         self.header("Apps");
@@ -381,17 +417,63 @@ impl ControlBuilder {
             (ID_BROWSE, "Browse", BUTTON_WIDTH),
             (ID_REMOVE, "Remove", BUTTON_WIDTH),
         ]);
+        let left_bottom = self.y;
 
-        self.y += SECTION_GAP + BUTTON_GAP;
-        self.button_row(&[(ID_RESET_FEEL, "Reset feel", WIDE_BUTTON_WIDTH)]);
-        let status = Area {
-            x: MARGIN + WIDE_BUTTON_WIDTH + BUTTON_GAP,
-            y: self.y - BUTTON_HEIGHT - 1,
-            width: CONTENT_WIDTH - WIDE_BUTTON_WIDTH - BUTTON_GAP,
-            height: BUTTON_HEIGHT + 4,
+        self.x += COLUMN_WIDTH + COLUMN_GAP;
+        self.y = top;
+        self.header("Settings for");
+        self.app_picker();
+        self.y += BUTTON_GAP;
+        for (index, slider) in FeelControl::ALL.into_iter().enumerate() {
+            self.slider(index, slider);
+        }
+        self.y += BUTTON_GAP;
+        self.checkboxes(&[ID_INVERT_VERTICAL, ID_INVERT_HORIZONTAL, ID_SHIFT_HORIZONTAL]);
+        self.y = left_bottom - BUTTON_HEIGHT;
+        self.button_row(&[(ID_RESET, RESET_SHARED_TEXT, RESET_BUTTON_WIDTH)]);
+
+        self.x = MARGIN;
+        self.y = left_bottom + SECTION_GAP;
+        let footer = self.row(BUTTON_HEIGHT);
+        let text = Area {
+            y: footer.y + SLIDER_TEXT_INSET,
+            height: footer.height - SLIDER_TEXT_INSET,
+            ..footer
         };
+        let version = Area { width: VERSION_WIDTH, ..text };
+        let button = Area {
+            x: footer.x + VERSION_WIDTH,
+            width: BUTTON_WIDTH,
+            ..footer
+        };
+        let status_x = button.x + button.width + 2 * BUTTON_GAP;
+        let status = Area {
+            x: status_x,
+            width: CLIENT_WIDTH - MARGIN - status_x,
+            ..text
+        };
+        let version_text = format!("Version {CURRENT_VERSION}");
+        self.add("STATIC", &version_text, ui::SS_NOPREFIX, ID_LABEL, version);
+        self.add("BUTTON", "Check now", ui::WS_TABSTOP, ID_CHECK_UPDATE, button);
         self.add("STATIC", "", ui::SS_NOPREFIX, ID_STATUS, status);
-        (self.controls, self.y + MARGIN - 4)
+        (self.controls, self.y + MARGIN - BUTTON_GAP)
+    }
+
+    fn app_picker(&mut self) {
+        let row = self.row(BUTTON_HEIGHT);
+        let picker = Area {
+            width: row.width - BUTTON_WIDTH - BUTTON_GAP,
+            height: DROPDOWN_HEIGHT,
+            ..row
+        };
+        let button = Area {
+            x: row.x + row.width - BUTTON_WIDTH,
+            width: BUTTON_WIDTH,
+            ..row
+        };
+        let style = ui::CBS_DROPDOWNLIST | ui::WS_VSCROLL | ui::WS_TABSTOP;
+        self.add("COMBOBOX", "", style, ID_APP_PICKER, picker);
+        self.add("BUTTON", "Add app", ui::WS_TABSTOP, ID_ADD_PROFILE, button);
     }
 
     fn header(&mut self, text: &str) {
@@ -472,7 +554,7 @@ impl ControlBuilder {
     }
 
     fn row(&mut self, height: i32) -> Area {
-        let area = Area { x: MARGIN, y: self.y, width: CONTENT_WIDTH, height };
+        let area = Area { x: self.x, y: self.y, width: COLUMN_WIDTH, height };
         self.y += height;
         area
     }
@@ -506,7 +588,8 @@ impl WindowState {
         let theme = self.theme.borrow();
         ui::set_dark_title_bar(self.hwnd, theme.is_dark);
         for placed in &self.controls {
-            ui::set_control_theme(placed.hwnd, theme.is_dark);
+            let is_dropdown = placed.hwnd == control(self.hwnd, ID_APP_PICKER);
+            ui::set_control_theme(placed.hwnd, theme.is_dark, is_dropdown);
         }
         unsafe {
             ui::InvalidateRect(self.hwnd, null(), 1);
@@ -573,10 +656,13 @@ impl WindowState {
     }
 
     fn refresh(&self) {
-        let mut config = self.store.snapshot();
+        let mut shared = self.store.snapshot();
+        self.refresh_picker(&shared);
+        let mut config = shared.settings_for(self.edited_app.borrow().as_deref());
         for checkbox in &CHECKBOXES {
             if let Some(field) = checkbox.toggle {
-                self.set_checked(checkbox.id, *field(&mut config));
+                let source = if checkbox.is_per_app { &mut config } else { &mut shared };
+                self.set_checked(checkbox.id, *field(source));
             }
         }
         for (index, slider) in FeelControl::ALL.into_iter().enumerate() {
@@ -588,9 +674,61 @@ impl WindowState {
             ui::set_text(control(self.hwnd, ID_VALUE_BASE + index), &slider.value_text(&config));
         }
         for choice in &FILTER_CHOICES {
-            self.set_checked(choice.id, choice.mode == config.app_filter);
+            self.set_checked(choice.id, choice.mode == shared.app_filter);
         }
-        self.refresh_apps(config.listed_apps().to_vec());
+        self.refresh_apps(shared.listed_apps().to_vec());
+        self.refresh_status();
+    }
+
+    fn refresh_picker(&self, config: &ScrollConfig) {
+        let picker = control(self.hwnd, ID_APP_PICKER);
+        let apps = config.configurable_apps();
+        let selected = self.edited_app.borrow().as_ref().and_then(|edited| {
+            apps.iter().position(|app| process_filter::same_target(app, edited))
+        });
+        self.edited_app.replace(selected.map(|index| apps[index].clone()));
+
+        let mut texts = vec![SHARED_SETTINGS_TEXT.to_string()];
+        texts.extend(apps.iter().map(|app| {
+            let name = process_filter::file_name(app);
+            if config.has_profile(app) {
+                format!("{name}  (own settings)")
+            } else {
+                name.to_string()
+            }
+        }));
+        if *self.shown_picker.borrow() != texts {
+            send(picker, ui::CB_RESETCONTENT, 0, 0);
+            for text in &texts {
+                let text = win32::to_wide_null(text);
+                send(picker, ui::CB_ADDSTRING, 0, text.as_ptr() as LPARAM);
+            }
+            self.shown_picker.replace(texts);
+        }
+        send(picker, ui::CB_SETCURSEL, selected.map_or(0, |index| index + 1), 0);
+
+        let has_own = selected.is_some_and(|index| config.has_profile(&apps[index]));
+        let reset = control(self.hwnd, ID_RESET);
+        let text = if selected.is_some() { RESET_APP_TEXT } else { RESET_SHARED_TEXT };
+        ui::set_text(reset, text);
+        unsafe {
+            let is_usable = selected.is_none() || has_own;
+            if !is_usable && ui::GetFocus() == reset {
+                ui::SetFocus(picker);
+            }
+            ui::EnableWindow(reset, i32::from(is_usable));
+        }
+    }
+
+    fn pick_edited_app(&self) {
+        let index = send(control(self.hwnd, ID_APP_PICKER), ui::CB_GETCURSEL, 0, 0);
+        let apps = self.store.snapshot().configurable_apps();
+        let app = usize::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| apps.get(index).cloned());
+        self.edited_app.replace(app);
+        self.refresh();
     }
 
     fn refresh_startup(&self) {
@@ -642,6 +780,11 @@ impl WindowState {
         }
     }
 
+    fn change_edited(&self, change: impl FnOnce(&mut ScrollConfig)) {
+        let app = self.edited_app.borrow().clone();
+        self.change(|config| config.update_settings_for(app.as_deref(), change));
+    }
+
     fn save(&self) {
         unsafe {
             ui::KillTimer(self.hwnd, SAVE_TIMER_ID);
@@ -653,8 +796,17 @@ impl WindowState {
         self.set_status(status);
     }
 
-    fn set_status(&self, text: &str) {
-        ui::set_text(control(self.hwnd, ID_STATUS), text);
+    fn set_status(&self, problem: &'static str) {
+        self.problem.set(problem);
+        self.refresh_status();
+    }
+
+    fn refresh_status(&self) {
+        let text = match self.problem.get() {
+            "" => self.updates.status_text(),
+            problem => problem.to_string(),
+        };
+        ui::set_text(control(self.hwnd, ID_STATUS), &text);
     }
 
     fn on_slider(&self, slider_hwnd: HWND) {
@@ -666,7 +818,7 @@ impl WindowState {
             return;
         };
         let position = send(slider_hwnd, ui::TBM_GETPOS, 0, 0) as i32;
-        self.change(|config| {
+        self.change_edited(|config| {
             if slider.position(config) != position {
                 slider.apply(config, position);
             }
@@ -680,12 +832,24 @@ impl WindowState {
             }
             return;
         }
+        if id == ID_APP_PICKER {
+            if code == ui::CBN_SELCHANGE {
+                self.pick_edited_app();
+            }
+            return;
+        }
         if code != ui::BN_CLICKED {
             return;
         }
-        if let Some(field) = find_checkbox(id).and_then(|checkbox| checkbox.toggle) {
+        if let Some((checkbox, field)) =
+            find_checkbox(id).and_then(|checkbox| Some((checkbox, checkbox.toggle?)))
+        {
             let checked = self.is_checked(id);
-            self.change(|config| *field(config) = checked);
+            if checkbox.is_per_app {
+                self.change_edited(|config| *field(config) = checked);
+            } else {
+                self.change(|config| *field(config) = checked);
+            }
             return;
         }
         if let Some(choice) = FILTER_CHOICES.iter().find(|choice| choice.id == id) {
@@ -701,7 +865,9 @@ impl WindowState {
                 }
             }
             ID_REMOVE => self.remove_selected_app(),
-            ID_RESET_FEEL => self.reset_feel(),
+            ID_ADD_PROFILE => self.add_app_with_own_settings(),
+            ID_RESET => self.reset(),
+            ID_CHECK_UPDATE => self.updates.request_check(),
             ui::IDCANCEL => unsafe {
                 DestroyWindow(self.hwnd);
             },
@@ -729,7 +895,12 @@ impl WindowState {
         let Some(app) = self.shown_apps.borrow().get(index).cloned() else {
             return;
         };
-        self.change(|config| config.listed_apps_mut().retain(|path| *path != app));
+        self.change(|config| {
+            config.listed_apps_mut().retain(|path| *path != app);
+            if config.app_filter == AppFilterMode::OnlyListed {
+                config.remove_profile(&app);
+            }
+        });
         self.refresh();
         let last = self.shown_apps.borrow().len().checked_sub(1);
         if let Some(last) = last {
@@ -738,22 +909,50 @@ impl WindowState {
         self.refresh_remove_button();
     }
 
-    fn reset_feel(&self) {
-        let question = "Set all Feel sliders back to their defaults? Your apps stay in the list.";
+    fn reset(&self) {
+        if let Some(app) = self.edited_app.borrow().as_deref() {
+            self.change(|config| config.remove_profile(app));
+            return;
+        }
+        let question = "Set all sliders back to their defaults? Your apps keep their own settings.";
         if ui::ask_yes_no(self.hwnd, TITLE, question) {
             self.change(feel::reset_feel);
         }
     }
 
     fn add_running_app(&self) {
+        let covered = self.store.snapshot().listed_apps().to_vec();
+        if let Some(app) = self.choose_app(ID_ADD_RUNNING, &covered, false) {
+            self.add_app(&app);
+        }
+    }
+
+    fn add_app_with_own_settings(&self) {
         let config = self.store.snapshot();
-        let names =
-            process_filter::addable_names(&ui::running_app_paths(), config.listed_apps());
+        let mut covered = config.configurable_apps();
+        covered.extend(config.listed_apps().iter().cloned());
+        let Some(app) = self.choose_app(ID_ADD_PROFILE, &covered, true) else {
+            return;
+        };
+        self.change(|config| {
+            if config.app_filter == AppFilterMode::OnlyListed {
+                process_filter::add_target(&mut config.target_exe_paths, &app);
+            } else if !config.has_profile(&app) {
+                config.set_profile(AppProfile::capture(&app, config));
+            }
+        });
+        self.edited_app.replace(Some(app));
+        self.refresh();
+    }
+
+    fn choose_app(&self, button_id: usize, covered: &[String], has_browse: bool) -> Option<String> {
+        let names = process_filter::addable_names(&ui::running_app_paths(), covered);
+        let browse_item = names.len() + 1;
         let mut button = RECT::default();
         let picked = unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
-                return;
+                return None;
             }
             if names.is_empty() {
                 let text = win32::to_wide_null("No other open apps found");
@@ -763,7 +962,12 @@ impl WindowState {
                 let text = win32::to_wide_null(&name.replace('&', "&&"));
                 AppendMenuW(menu, MF_STRING, index + 1, text.as_ptr());
             }
-            ui::GetWindowRect(control(self.hwnd, ID_ADD_RUNNING), &mut button);
+            if has_browse {
+                let text = win32::to_wide_null("Browse...");
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, browse_item, text.as_ptr());
+            }
+            ui::GetWindowRect(control(self.hwnd, button_id), &mut button);
             let picked = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | ui::TPM_RETURNCMD,
@@ -776,9 +980,10 @@ impl WindowState {
             DestroyMenu(menu);
             picked as usize
         };
-        if let Some(name) = picked.checked_sub(1).and_then(|index| names.get(index)) {
-            self.add_app(name);
+        if has_browse && picked == browse_item {
+            return ui::pick_exe(self.hwnd);
         }
+        names.into_iter().nth(picked.checked_sub(1)?)
     }
 
     fn on_control_color(&self, msg: u32, hdc: ui::HDC) -> LRESULT {

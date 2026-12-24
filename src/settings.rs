@@ -82,8 +82,7 @@ impl SettingsStore {
     }
 
     fn apply(&self, config: ScrollConfig) {
-        self.matcher
-            .update_filter(config.app_filter, config.listed_apps());
+        self.matcher.update_filter(&config);
         self.runtime.update_config(config);
     }
 
@@ -120,10 +119,7 @@ mod tests {
                 .join(format!("smooth_scroll_settings_{name}_{}.json", std::process::id()));
             let _ = fs::remove_file(&path);
             let config = config::load_or_create(&path);
-            let matcher = Arc::new(ProcessTargetMatcher::new(
-                config.app_filter,
-                config.listed_apps(),
-            ));
+            let matcher = Arc::new(ProcessTargetMatcher::new(&config));
             let runtime = ScrollRuntime::new(
                 config,
                 60,

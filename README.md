@@ -22,6 +22,12 @@ To open Settings later, right click the tray icon and choose Settings, or run th
 * **Only these apps**: smooth only the apps in the list. This is the default, with Chrome, Edge, Brave and Firefox
 * **All apps except these**: smooth everything but the apps in the list. Add games here if they use the wheel
 
+### Settings per app
+Pick an app under **Settings for** and move a slider or change a direction option. That app now has its own settings, and every other app keeps following **All apps**. **Use shared settings** puts an app back on the common ones. **Add app** adds an app that is not there yet.
+
+### Updates
+SmoothScroll keeps itself up to date. It checks this repository 30 seconds after it starts and then once a day, verifies the download against the SHA 256 that GitHub publishes, and restarts only while the PC is idle and Settings is closed. Your settings stay as they are. Turn off **Update automatically** to stop this, or press **Check now** to look right away. Versions before 0.5.0 have to be replaced by hand once.
+
 Apps running as administrator keep their normal scrolling, because Windows blocks other apps from sending input to them.
 
 ## Features
@@ -34,6 +40,8 @@ Apps running as administrator keep their normal scrolling, because Windows block
 * Vertical wheel inertia and horizontal inertia via tilt wheel or Shift plus vertical wheel
 * Automatic momentum cancellation on mouse click, cursor leaving target window, or Ctrl, Alt, and Win modifiers
 * App filter by file name or full path, with cached process lookups
+* Separate feel and direction settings for each app
+* Silent, verified updates from GitHub releases
 * Native Settings window that follows the Windows light or dark mode
 * Single standalone binary with zero external Cargo dependencies
 * System tray icon with left click pause toggle and right click menu (Pause or Resume, Settings, Start with Windows, Exit)
@@ -66,6 +74,8 @@ Settings are saved in `config.json` beside the exe. Most people never need to op
 * `app_filter`: `"only_listed"` or `"all_except_listed"`
 * `target_exe_paths`: apps to smooth in `only_listed` mode, as full paths or file names (such as `"Discord.exe"`)
 * `excluded_exe_paths`: apps to leave alone in `all_except_listed` mode
+* `app_profiles`: apps with their own settings, each with an `app` name or path and its own feel and direction values
+* `auto_update`: check GitHub for new versions and install them
 
 ## Browser Note
 For Chromium based browsers, open `chrome://flags`, set `Smooth Scrolling` to `Disabled`, and relaunch so the browser does not double smooth incoming fractional wheel frames.

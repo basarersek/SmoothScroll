@@ -4,9 +4,14 @@ pub trait ScrollEmitter: Send + Sync {
     fn emit_scroll(&self, vertical_delta: i32, horizontal_delta: i32);
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TargetApp {
+    pub profile: Option<usize>,
+}
+
 pub trait TargetWindowMatcher: Send + Sync {
-    fn is_target_at_point(&self, x: i32, y: i32) -> bool;
-    fn is_target_at_cursor(&self) -> bool;
+    fn target_at_point(&self, x: i32, y: i32) -> Option<TargetApp>;
+    fn target_at_cursor(&self) -> Option<TargetApp>;
     fn invalidate_cache(&self);
 }
 
